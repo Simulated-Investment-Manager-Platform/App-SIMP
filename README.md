@@ -56,8 +56,9 @@ Or run the whole stack with Docker: `docker compose up -d --build`, then
 | `simp run --preset index_t1_flows [--set k=v]` | Submit and execute a run (`handoff_replay`, `index_t0_effective`, `phase1_generator`) |
 | `simp report RUN_ID` | Fund + TCA summary |
 | `simp replay RUN_ID` | Re-run the same config + snapshot; exit 1 unless the output hash matches |
-| `simp study counterfactual_chain\|dividend_rule\|exclusions\|cost_params\|flow_regime` | Run studies |
+| `simp study counterfactual_chain\|dividend_rule\|exclusions\|cost_params\|flow_regime\|fill_model` | Run studies |
 | `simp lab t3-job RUN_ID` | Data Lab job spec for T3 (`bmll2.simulation`) validation of the largest orders |
+| `simp lab fill-sample-plan` | Stratified (ticker, MIC, date) plan for the L3 pull behind the Phase 3 fill model |
 
 ## What is implemented (mapped to the spec)
 
@@ -87,6 +88,13 @@ every session against an independent P&L path, and any break stops the run with 
   square-root impact models; **T2** tick replay capped at 10% of each interval's volume. **T3**
   (`bmll2.simulation`) is Data Lab–only: the engine raises with instructions and
   `simp lab t3-job` writes the job spec.
+- **Probability of fill** (`fill.model`, [docs/fill-probability.md](docs/fill-probability.md)): with
+  `always` (the default) every passive order fills, as before. `bmll_empirical` uses BMLL's daily
+  60 s `FillProbability` by side and book level. `queue` is a queue-depletion model calibrated to
+  that number each day, adding size, horizon and time-of-day dependence and adverse selection.
+  Missed passive quantity crosses the spread or expires. The TCA reports fill rate (realised vs
+  predicted), the cost of non-fills, spread capture and passive markouts. LOC orders fill only
+  inside their limit.
 - Hard stops: missing price, unreviewed or unsupported corporate action on a held name, same-day
   split plus dividend, and negative net liquid cash. No merger payoff is ever invented: names with a
   declared unsupported event are excluded and exited before the ex-date. CRSP CIZ often leaves the

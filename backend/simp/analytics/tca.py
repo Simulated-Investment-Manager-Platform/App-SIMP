@@ -63,6 +63,10 @@ def build_tca(
     fills_by_pm: dict[str, list[Any]] = defaultdict(list)
     for f in out.fills:
         fills_by_pm[f.pm_order_id].append(f)
+    children_by_to: dict[str, list[Any]] = defaultdict(list)
+    for c in out.children:
+        if c.fill_estimate:
+            children_by_to[c.trader_order_id].append(c)
     decision_type = {d.decision_id: d.decision_type for d in out.decisions}
     # aggregate same-side quantity per (date, name) for auction-impact repricing
     agg: dict[tuple[int, int, int], float] = defaultdict(float)
@@ -153,6 +157,13 @@ def build_tca(
         nxt_open = float("nan")
         if auc_q and i + 1 < md.D and math.isfinite(float(md.opn[i + 1, j])):
             nxt_open = s * (float(md.opn[i + 1, j]) * split_factor(md, j, i, i + 1) - close) / close
+        fm = _fill_metrics(
+            [c for t in traders for c in children_by_to.get(t.trader_order_id, [])],
+            cont,
+            s,
+            notional_x,
+            lambda x, i=i, j=j: _mid_after(intra, i, j, x, 60),
+        )
         flags = sorted({fl for x in fills for fl in (x.ref_snapshot.get("flags") or [])} | set(o.flags))
         venues: dict[str, float] = defaultdict(float)
         for x in fills:
@@ -202,6 +213,7 @@ def build_tca(
                 auction_bucket=str(bucket(np.array([pct_auc]), AUC_EDGES, AUC_LABELS)[0]),
                 auction_share=auc_q / qx_exec if qx_exec else float("nan"),
                 passive_share=passive_q / cont_q if cont_q else float("nan"),
+                **fm,
                 markout_1s=mk[1],
                 markout_5s=mk[5],
                 markout_60s=mk[60],
@@ -267,6 +279,70 @@ def build_tca(
             )
         )
     return rows, reprices
+
+
+def _mid_after(intra: IntradayService, i: int, j: int, f: Any, dt_s: int) -> tuple[float, float]:
+    sec = minutes_from_open(intra.local(f.exec_ts).time()) * 60
+    return intra.mid_at_seconds(i, j, sec), intra.mid_at_seconds(i, j, min(sec + dt_s, 23400))
+
+
+def _fill_metrics(
+    children: list[Any], cont: list[Any], s: int, notional_x: float, mids: Any
+) -> dict[str, Any]:
+    """Order-level fill-model TCA: passive postings vs fills, cleanup after misses, spread capture
+    and the 60 s markout of passive fills (adverse selection). Null columns without a fill model."""
+    nan = float("nan")
+    empty: dict[str, Any] = {
+        "fill_model": None,
+        "passive_posted_qty": None,
+        "passive_filled_qty": None,
+        "passive_fill_rate": nan,
+        "pred_fill_rate": nan,
+        "cleanup_qty": None,
+        "nonfill_cost_bps": nan,
+        "spread_capture_bps": nan,
+        "passive_markout_60s": nan,
+    }
+    if not children:
+        return empty
+    posted = filled = expected = 0.0
+    cleanup_ids: dict[str, float] = {}
+    model = None
+    for c in children:
+        fe = c.fill_estimate
+        model = model or fe.get("model")
+        for _m, q, _pf, ef, f in fe.get("postings") or []:
+            posted += q
+            filled += f
+            expected += ef * q
+        if fe.get("cleanup_of") and fe.get("missed_limit") is not None:
+            cleanup_ids[c.child_order_id] = float(fe["missed_limit"])
+    clean_q = nonfill = cap = mk_num = mk_den = 0.0
+    for x in cont:
+        w = x.quantity * x.price
+        if x.child_order_id in cleanup_ids:
+            lim = cleanup_ids[x.child_order_id]
+            clean_q += x.quantity
+            nonfill += s * (x.price - lim) / lim * w
+        elif x.liquidity in ("ADD", "MIDPOINT") and x.ref_snapshot.get("fill_model"):
+            # against the mid at the fill, shifted by the order's own impact (T1), as the limit was
+            mid = float(x.ref_snapshot.get("mid") or x.price)
+            mid *= 1 + s * float(x.ref_snapshot.get("impact_bps") or 0.0) / 1e4
+            cap += s * (mid - x.price) / mid * w
+            m0, m1 = mids(x)
+            mk_num += s * (m1 - m0) / m0 * w
+            mk_den += w
+    return {
+        "fill_model": model,
+        "passive_posted_qty": posted,
+        "passive_filled_qty": filled,
+        "passive_fill_rate": filled / posted if posted else nan,
+        "pred_fill_rate": expected / posted if posted else nan,
+        "cleanup_qty": clean_q,
+        "nonfill_cost_bps": _bps(nonfill / notional_x) if notional_x else nan,
+        "spread_capture_bps": _bps(cap / notional_x) if notional_x else nan,
+        "passive_markout_60s": _bps(mk_num / mk_den) if mk_den else nan,
+    }
 
 
 def strategy_is_auction(s: str) -> bool:

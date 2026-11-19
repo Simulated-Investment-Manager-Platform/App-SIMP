@@ -265,13 +265,20 @@ runs, with a message like *"Cost-model parameters: 9 runs queued"*.
 | **S3** | **Flow regime** | 6 | Flow σ of 5 / 10 / 25 bps a day × cash buffer of 10 / 50 bps | How flow intensity and the buffer drive cost, cash drag and TE | **Results**; **Fund** → flows for any step |
 | **S4** | **Exclusion policy** | 2 | `exclude_securities` vs `keep_securities` | The TD effect of leaving out names with unresolved corporate actions (0.6–3.3% of index weight a quarter in the handoff) | **Results**; **Fund** → *Index weight excluded per decision* |
 | **S5** | **Provisional dividend rule** | 2 | Rule on vs off | The NAV, TD and TE effect of booking declared but unconfirmed dividends | **Results**: Prov. dividends column |
+| **S6** | **Probability of fill** | 5 | every passive order fills (R3 as is) → BMLL empirical 60 s fill probability → queue model calibrated to BMLL → queue model, unfilled quantity expires → queue model, posted one level behind | How much of the passive saving the engine assumed survives once passive orders can miss, and what the misses cost | **Results**: Δ exec cost vs the first step; **TCA** → *Probability of fill* for any step |
 
 **Before S4 and S1** (their `keep_securities` step): **Data** → tab **Corporate-action review**. For
 each PENDING row, click **Approve** or **Reject**. Mergers (`MG`) can't be approved: they stay
 excluded. `keep_securities` keeps only names whose actions are approved. Every run records the
 review set's hash.
 
-**In total:** R1–R4 (4 runs), plus R5 if you want it, plus 25 study runs.
+**Before S6:** pull the BMLL fill behaviour ([live-data-setup.md §5b](live-data-setup.md#5b-fill-behaviour-fill-models-optional)).
+Without it the fill models run on priors and the TCA shows a "priors" badge. The fill models only
+change continuous trading (VWAP remainders, arrival orders, flows that spill out of the auction),
+so on an index fund that trades mostly at the close the fund-level change is small. Read the
+*Probability of fill* panel, not just the headline cost.
+
+**In total:** R1–R4 (4 runs), plus R5 if you want it, plus 30 study runs.
 
 ---
 
@@ -319,6 +326,18 @@ The left nav, top to bottom:
   of NAV.
 - **Provisional:** more than 1% of notional used a fallback: auction price from CRSP, auction volume
   from the 20-day median, or no Trades Plus bars in T2.
+- **Probability of fill** (runs with a fill model, *New run* → *Execution model* → *Probability of
+  fill*; [fill-probability.md](fill-probability.md)):
+  - **Passive fill rate:** filled ÷ posted quantity of passive postings, beside what the model predicted.
+  - **Calibration:** predicted vs realised fill rate per probability bin. In a simulated run the fills are
+    drawn from the model, so this is a self-consistency check. It becomes a real validation once
+    T3 or real fills are imported ([fill-probability-data.md](fill-probability-data.md), Tier C).
+  - **Non-fill cost:** what crossing the spread after a miss cost against the limit that missed, in bps
+    of executed $.
+  - **Spread capture:** passive fills against the mid at the time of the fill. It is below the half
+    spread, often negative, because the queue model fills orders when the price moves through them.
+    That is adverse selection.
+  - **By group:** time of day, venue, book level, size, strategy, broker.
 
 ### Reading the fund report
 

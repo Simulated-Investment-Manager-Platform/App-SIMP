@@ -26,10 +26,11 @@ def minutes_from_open(t: time) -> float:
 
 def ts_at(day_i_date: object, minute: float) -> datetime:
     total = OPEN_MIN + minute
-    h, m = divmod(int(total), 60)
-    s = int(round((total - int(total)) * 60))
-    if s == 60:
-        m, s = m + 1, 0
+    whole = int(total)
+    s = int(round((total - whole) * 60))
+    if s == 60:  # rounds up into the next minute (and hour: 10:59:59.6 -> 11:00:00)
+        whole, s = whole + 1, 0
+    h, m = divmod(whole, 60)
     return ny_ts(day_i_date, time(h, m, min(s, 59)))  # type: ignore[arg-type]
 
 

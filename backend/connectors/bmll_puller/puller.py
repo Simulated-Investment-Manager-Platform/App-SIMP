@@ -58,6 +58,28 @@ DAILY_METRICS = [
     "Volume",
 ]
 
+# Fill models (simp/execution/fill_prob.py): BMLL "metric|suffix" names, as listed in this
+# account's available_metrics.csv. Mirrors simp.data.lake.contracts FILL_DAILY_FIELDS /
+# BOOK_30M_FIELDS (this env cannot import simp).
+_S = ("Bid", "Ask")
+FILL_DAILY_METRICS = (
+    [f"FillProbability|{b}{lv}" for b in _S for lv in range(1, 6)]
+    + [f"TWALiquidityAroundBBO|{b}{lv}LevelsShares" for b in _S for lv in range(1, 6)]
+    + [f"{m}|{b}" for m in ("ExecutedVolume", "ExecutedCount", "InsertVolume", "InsertCount", "DeleteVolume") for b in _S]
+    + [f"MeanRestingTime|{b}{k}1" for b in _S for k in ("Cancelled", "Filled")]
+    + ["Spread|AbsTWATicks"]
+    + [f"EBBOOrderPercentage|{k}" for k in ("Filled", "Partial", "Cancelled")]
+)
+BOOK_30M_METRICS = [
+    "ExecutedVolume|Bid",
+    "ExecutedVolume|Ask",
+    "DeleteVolume|Bid",
+    "DeleteVolume|Ask",
+    "LiquidityAroundBBO|Bid1LevelsShares",
+    "LiquidityAroundBBO|Ask1LevelsShares",
+    "Spread|AbsTWATicks",
+]
+
 # SDK output name -> SIMP lake contract name (first match wins).
 RENAME = {
     "ObjectId": "ListingId",
@@ -356,6 +378,96 @@ def daily_analytics(listing_ids: list[int], start: date, end: date) -> pd.DataFr
     return df.rename(columns={c: back[c] for c in df.columns if c in back and back[c] not in df.columns})
 
 
+def _available_names(listing_id: int, freq: str) -> set[str]:
+    import bmll
+
+    av = bmll.time_series.available(object_id=listing_id)
+    if "frequency" in av.columns:
+        av = av[av["frequency"].astype(str).str.upper() == freq.upper()]
+    if {"metric", "suffix"} <= set(av.columns):
+        return {
+            f"{m}|{x}" if isinstance(x, str) and x and x.lower() != "nan" else str(m)
+            for m, x in zip(av["metric"], av["suffix"])
+        }
+    return {str(x) for x in av[av.columns[0]]}
+
+
+def _wanted(listing_id: int, freq: str, wanted: list[str]) -> list[str]:
+    have = _available_names(listing_id, freq)
+    keep = [w for w in wanted if w in have]
+    for w in wanted:
+        if w not in have:
+            print(f"    {w:44s} NOT AVAILABLE at {freq} (the fill model uses its prior)", flush=True)
+    return keep
+
+
+def fill_behaviour(listing_ids: list[int], start: date, end: date) -> pd.DataFrame:
+    """Daily fill-behaviour metrics (FillProbability by side and level, depth, order placement
+    statistics, resting times) for the primary listings -> ``fill_behaviour.parquet``."""
+    import bmll
+
+    keep = _wanted(listing_ids[0], "D", FILL_DAILY_METRICS)
+    if not keep:
+        raise SystemExit("none of the fill-behaviour metrics are available for this account")
+    bases = sorted({k.split("|")[0] for k in keep})
+    df = _batched(
+        "fill_behaviour",
+        listing_ids,
+        25,
+        lambda b: bmll.time_series.query(
+            start_date=start, end_date=end, metric=bases, frequency="D", object_ids=b, object_type="Listing"
+        ),
+    )
+    df = _rename(df)
+    cols = ["ListingId", "Date"] + [k for k in keep if k in df.columns]
+    return df[cols]
+
+
+def _bucket(df: pd.DataFrame) -> pd.Series:
+    """30-minute bucket 0..12 of the regular session (09:30 New York = 0) from the row timestamp.
+    BMLL may stamp a bucket by its start or its end: if no row starts at 09:30 but one starts at
+    10:00, the stamps are bucket ends and are shifted back by one bucket."""
+    dt = [c for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
+    tcol = next((c for c in dt if c != "Date"), None) or next(
+        (c for c in df.columns if "time" in c.lower() and c != "Date"), None
+    )
+    if tcol is None and "Date" in dt and (pd.to_datetime(df["Date"]).dt.hour > 0).any():
+        tcol = "Date"  # the bucket timestamp arrived in the Date column
+    if tcol is None:
+        raise SystemExit(f"30-minute query returned no timestamp column: {list(df.columns)}")
+    ts = pd.to_datetime(df[tcol])
+    ts = ts.dt.tz_localize("UTC") if ts.dt.tz is None else ts
+    ny = ts.dt.tz_convert("America/New_York")
+    mins = ny.dt.hour * 60 + ny.dt.minute - (9 * 60 + 30)
+    b = (mins // 30).astype("int64")
+    if not (mins == 0).any() and (mins == 30).any():
+        b = b - 1
+    df["Date"] = ny.dt.tz_localize(None).dt.normalize()  # the New York session date of the bucket
+    return b
+
+
+def book_30m(listing_ids: list[int], start: date, end: date) -> pd.DataFrame:
+    """Execution volume, cancellations, depth at the touch and spread in ticks per 30-minute bucket
+    (time-of-day shape of the fill model) -> ``book_30m.parquet``."""
+    import bmll
+
+    keep = _wanted(listing_ids[0], "30M", BOOK_30M_METRICS)
+    if not keep:
+        raise SystemExit("none of the 30-minute book metrics are available for this account")
+    bases = sorted({k.split("|")[0] for k in keep})
+
+    def fetch(b: list[int]) -> pd.DataFrame:
+        df = bmll.time_series.query(
+            start_date=start, end_date=end, metric=bases, frequency="30M", object_ids=b, object_type="Listing"
+        )
+        df = _rename(df)
+        df["Bucket"] = _bucket(df)
+        df = df[(df["Bucket"] >= 0) & (df["Bucket"] <= 12)]
+        return df[["ListingId", "Date", "Bucket"] + [k for k in keep if k in df.columns]]
+
+    return _batched("book_30m", listing_ids, 10, fetch)
+
+
 CT_COLS = {"ListingId": "int64", "Date": "datetime64[ns]", "ClassificationName": "string",
            "ExecutionVenue": "string", "TradeVolume": "float64", "TradeNotionalUSD": "float64"}
 
@@ -524,6 +636,13 @@ def main() -> None:
     ap.add_argument("--end")
     ap.add_argument("--out")
     ap.add_argument("--t2-needs", help="CSV from `simp data export-t2-needs <run>`: pull Trades Plus minute bars only")
+    ap.add_argument(
+        "--fill",
+        action="store_true",
+        help="pull only the fill-model inputs (fill_behaviour.parquet, daily) for the primary listings "
+        "in <out>/reference_listing.parquet; add --fill-30m for book_30m.parquet",
+    )
+    ap.add_argument("--fill-30m", action="store_true", help="with --fill: also pull the 30-minute book metrics")
     a = ap.parse_args()
     login()
     if a.check_auth:
@@ -538,6 +657,28 @@ def main() -> None:
         print("T2: Trades Plus @SIP minute bars", flush=True)
         n = trades_plus_minute(pd.read_csv(a.t2_needs), out / "trades_plus_minute.parquet")
         print(f"trades_plus_minute: {n:,} bars written to {out / 'trades_plus_minute.parquet'}", flush=True)
+        return
+    if a.fill:
+        if not (a.start and a.end and a.out):
+            ap.error("--fill needs --start, --end and --out (the folder of an earlier full pull)")
+        out = Path(a.out)
+        CHUNKS = out / "_chunks"
+        CHUNKS.mkdir(parents=True, exist_ok=True)
+        ref = pd.read_parquet(out / "reference_listing.parquet")
+        prim = ref[(ref["IsPrimary"]) & (ref["MIC"] == ref["OPOL"])] if {"IsPrimary", "OPOL"} <= set(ref.columns) else ref
+        prim = prim[prim["MIC"] != "@SIP"]  # order-book metrics exist on venue listings only
+        lids = sorted(prim["ListingId"].astype(int).unique().tolist())
+        s, e = date.fromisoformat(a.start), date.fromisoformat(a.end)
+        print(f"fill: daily fill behaviour for {len(lids)} primary listings", flush=True)
+        fb = fill_behaviour(lids, s, e)
+        fb.to_parquet(out / "fill_behaviour.parquet")
+        print(f"fill_behaviour: {len(fb):,} rows, {len(fb.columns) - 2} metrics", flush=True)
+        if a.fill_30m:
+            print("fill: 30-minute book metrics", flush=True)
+            bk = book_30m(lids, s, e)
+            bk.to_parquet(out / "book_30m.parquet")
+            print(f"book_30m: {len(bk):,} rows", flush=True)
+        print("next: uv run simp data register-bmll <out> --only fill_behaviour --only book_30m", flush=True)
         return
     if not (a.isins and a.start and a.end and a.out):
         ap.error("--isins, --start, --end and --out are required")

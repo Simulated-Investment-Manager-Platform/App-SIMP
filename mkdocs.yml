@@ -6,3 +6,5 @@ nav:
   - Live data setup: live-data-setup.md
   - Run guide: run-guide.md
   - Operations: operations.md
+  - Fill probability: fill-probability.md
+  - Fill probability data (Tier B/C): fill-probability-data.md

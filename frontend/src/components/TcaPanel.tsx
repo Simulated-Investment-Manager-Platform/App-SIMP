@@ -7,6 +7,7 @@ import * as React from "react";
 
 import { BucketBars, ConcentrationChart, CostScatter, Heatmap, MethodBars } from "@/components/charts";
 import { type Col, DataTable } from "@/components/DataTable";
+import { FillPanel } from "@/components/FillPanel";
 import { LineageDrawer } from "@/components/Lineage";
 import { Badge, Button, Card, CardHeader, CostCell, DataLabel, Empty, ErrorBox, Select, Seg, Skeleton, Stat } from "@/components/ui";
 import { exportTable } from "@/lib/exports";
@@ -177,6 +178,8 @@ export function TcaPanel({ runId }: { runId: string }) {
                 </div>
               </Card>
             </div>
+
+            <FillPanel runId={runId} />
 
             {!f.date && byDate.data?.groups && (
               <Card>

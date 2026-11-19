@@ -13,6 +13,38 @@ import polars as pl
 
 F64, I64, STR, DATE, BOOL = pl.Float64, pl.Int64, pl.Utf8, pl.Date, pl.Boolean
 
+_SIDES = (("bid", "Bid"), ("ask", "Ask"))
+# Fill-probability inputs (simp/execution/fill_prob.py): derived field -> BMLL daily metric|suffix.
+FILL_DAILY_FIELDS: dict[str, str] = {
+    **{f"fp_{s}{lv}": f"FillProbability|{b}{lv}" for s, b in _SIDES for lv in range(1, 6)},
+    **{
+        f"depth_{s}{lv}": f"TWALiquidityAroundBBO|{b}{lv}LevelsShares"
+        for s, b in _SIDES
+        for lv in range(1, 6)
+    },
+    **{f"exec_vol_{s}": f"ExecutedVolume|{b}" for s, b in _SIDES},
+    **{f"exec_cnt_{s}": f"ExecutedCount|{b}" for s, b in _SIDES},
+    **{f"ins_vol_{s}": f"InsertVolume|{b}" for s, b in _SIDES},
+    **{f"ins_cnt_{s}": f"InsertCount|{b}" for s, b in _SIDES},
+    **{f"del_vol_{s}": f"DeleteVolume|{b}" for s, b in _SIDES},
+    **{f"rest_cxl_{s}": f"MeanRestingTime|{b}Cancelled1" for s, b in _SIDES},
+    **{f"rest_fill_{s}": f"MeanRestingTime|{b}Filled1" for s, b in _SIDES},
+    "spread_ticks": "Spread|AbsTWATicks",
+    "ebbo_filled": "EBBOOrderPercentage|Filled",
+    "ebbo_partial": "EBBOOrderPercentage|Partial",
+    "ebbo_cancelled": "EBBOOrderPercentage|Cancelled",
+}
+# Same, per 30-minute bucket of the regular session (Bucket 0 = 09:30-10:00 New York).
+BOOK_30M_FIELDS: dict[str, str] = {
+    "exec_bid": "ExecutedVolume|Bid",
+    "exec_ask": "ExecutedVolume|Ask",
+    "del_bid": "DeleteVolume|Bid",
+    "del_ask": "DeleteVolume|Ask",
+    "depth_bid1": "LiquidityAroundBBO|Bid1LevelsShares",
+    "depth_ask1": "LiquidityAroundBBO|Ask1LevelsShares",
+    "spread_ticks": "Spread|AbsTWATicks",
+}
+
 
 @dataclass(frozen=True)
 class Contract:
@@ -190,6 +222,20 @@ CONTRACTS: dict[tuple[str, str], Contract] = {
         },
         ("permno", "Date", "Minute"),
     ),
+    # Fill-probability inputs pulled by ``puller.py --fill`` (metric names vary by entitlement:
+    # every metric column is optional; a missing one uses the fill model's prior, flagged)
+    ("bmll", "fill_behaviour"): Contract(
+        1,
+        {"ListingId": I64, "Date": DATE, **{b: F64 for b in FILL_DAILY_FIELDS.values()}},
+        ("ListingId", "Date"),
+        optional=frozenset(FILL_DAILY_FIELDS.values()),
+    ),
+    ("bmll", "book_30m"): Contract(
+        1,
+        {"ListingId": I64, "Date": DATE, "Bucket": I64, **{b: F64 for b in BOOK_30M_FIELDS.values()}},
+        ("ListingId", "Date", "Bucket"),
+        optional=frozenset(BOOK_30M_FIELDS.values()),
+    ),
     ("bmll", "auction_imbalance"): Contract(
         1,
         {
@@ -231,6 +277,18 @@ CONTRACTS: dict[tuple[str, str], Contract] = {
         },
         ("permno", "date"),
         optional=frozenset({"adv20", "adv60", "auc_median20"}),
+    ),
+    ("derived", "fill_daily"): Contract(
+        1,
+        {"permno": I64, "listing_id": I64, "date": DATE, **{f: F64 for f in FILL_DAILY_FIELDS}},
+        ("permno", "date"),
+        optional=frozenset(FILL_DAILY_FIELDS),
+    ),
+    ("derived", "book_30m"): Contract(
+        1,
+        {"permno": I64, "date": DATE, "bucket": I64, **{f: F64 for f in BOOK_30M_FIELDS}},
+        ("permno", "date", "bucket"),
+        optional=frozenset(BOOK_30M_FIELDS),
     ),
     ("derived", "venue_share"): Contract(
         1,

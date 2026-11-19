@@ -19,6 +19,7 @@ const KINDS = [
   ["exclusions", "Exclusion policy", "exclude_securities vs keep_securities where both are valid: the TD effect of the excluded weight."],
   ["cost_params", "Cost-model parameters", "Y, κ and β at ±50% and the MOC auction share at 2% and 10%: how total cost and TD move."],
   ["flow_regime", "Flow regime", "σ at 5, 10 and 25 bps a day × cash buffer at 10 and 50 bps."],
+  ["fill_model", "Probability of fill", "Every passive order fills vs BMLL's empirical 60 s fill probability vs the calibrated queue model (plus unfilled-expires and one-level-behind variants): how much of the passive saving survives uncertain fills."],
 ] as const;
 
 export default function Studies() {

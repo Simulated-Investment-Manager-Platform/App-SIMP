@@ -258,6 +258,7 @@ child_order = Table(
     Column("sent_ts", TS, nullable=False),
     Column("tif", String(9), nullable=False),
     Column("status", String(10), nullable=False),
+    Column("fill_estimate", J),  # fill models: postings and their estimated fill probabilities
     Index("ix_child_to", "trader_order_id"),
     Index("ix_child_run", "run_id"),
 )
@@ -483,6 +484,16 @@ tca_order = Table(
     Column("auction_bucket", String(12)),
     Column("auction_share", Float),
     Column("passive_share", Float),
+    # fill models (null when every passive order was assumed to fill)
+    Column("fill_model", String(32)),
+    Column("passive_posted_qty", QTY),
+    Column("passive_filled_qty", QTY),
+    Column("passive_fill_rate", Float),
+    Column("pred_fill_rate", Float),
+    Column("cleanup_qty", QTY),
+    Column("nonfill_cost_bps", Float),
+    Column("spread_capture_bps", Float),
+    Column("passive_markout_60s", Float),
     Column("markout_1s", Float),
     Column("markout_5s", Float),
     Column("markout_60s", Float),

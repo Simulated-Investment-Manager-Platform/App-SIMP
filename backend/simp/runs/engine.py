@@ -101,7 +101,9 @@ class Engine:
         self.unit_nav = cfg.initial_unit_nav
         self.policy = policy or load_policy(cfg.desk_policy)
         self.intra = IntradayService(md)
-        self.executor = Executor(md, self.intra, cfg.execution_model, cfg.cost, self.ids, run_id, cfg.seed)
+        self.executor = Executor(
+            md, self.intra, cfg.execution_model, cfg.cost, self.ids, run_id, cfg.seed, fill=cfg.fill
+        )
         self.fund_type = FundType.SYNTHETIC if cfg.strategy == "synthetic_generator" else FundType.INDEX
         self.strategy = SyntheticGenerator() if self.fund_type == FundType.SYNTHETIC else IndexReplication()
         self.flowproc = FlowProcess(cfg.flows, cfg.seed)

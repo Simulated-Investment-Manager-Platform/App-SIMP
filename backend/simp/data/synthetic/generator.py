@@ -14,6 +14,9 @@ The world it builds:
 * BMLL: primary listing (OPOL) on XNYS/XNAS/ARCX/BATS plus an @SIP listing per instrument;
   daily VWAP/TWAP from a minute-level intraday path; closing/opening auction volumes
   (much larger on index-event dates); signed closing imbalance; spreads; venue mix.
+* BMLL fill behaviour (fill models): FillProbability by side and level from a queue model with
+  a known per-name queue factor (theta), book depth, order placement counts and resting times;
+  30-minute buckets for the last ``BOOK_30M_SESSIONS`` sessions only (live pulls may be partial).
 * Mapping edge cases: share classes, a dotted ticker, ISINs missing in BMLL reference
   (ticker fallback) and one name that cannot be mapped (review queue).
 """
@@ -37,6 +40,112 @@ DATA_END = date(2026, 7, 31)
 N_MINUTES = 390
 LIT = ["XNYS", "XNAS", "ARCX", "BATS", "EDGX", "IEXG", "MEMX"]
 SECTORS = ["TECH", "HLTH", "FINL", "COND", "COMM", "INDU", "CONS", "ENRG", "UTIL", "REAL", "MATR"]
+
+
+BOOK_30M_SESSIONS = 63
+DEPTH_CUM = np.array([1.0, 1.9, 2.75, 3.55, 4.3])  # cumulative depth on the best L levels / level 1
+DEPTH_30M = np.array([0.55, 0.8, 0.95, 1.0, 1.05, 1.1, 1.1, 1.1, 1.05, 1.05, 1.0, 0.95, 0.9])
+SPREAD_30M = np.array([1.6, 1.25, 1.1, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.98, 0.95])
+
+
+def _phi(x: np.ndarray) -> np.ndarray:
+    """Standard normal CDF, vectorised (Abramowitz-Stegun 7.1.26 erf, |error| < 1.5e-7)."""
+    z = np.abs(x) / np.sqrt(2.0)
+    t = 1.0 / (1.0 + 0.3275911 * z)
+    poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    erf = 1.0 - poly * np.exp(-z * z)
+    out: np.ndarray = 0.5 * (1.0 + np.sign(x) * erf)
+    return out
+
+
+def _gamma_tail(a: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Q(a, x) by the Wilson-Hilferty approximation (synthetic truth only; the model uses the exact one)."""
+    a = np.maximum(a, 0.25)
+    z = (np.cbrt(np.maximum(x, 0.0) / a) - (1.0 - 1.0 / (9.0 * a))) / np.sqrt(1.0 / (9.0 * a))
+    return 1.0 - _phi(z)
+
+
+def _fill_behaviour(
+    seed: int,
+    sessions: list[date],
+    lid: np.ndarray,
+    di: np.ndarray,
+    ji: np.ndarray,
+    px: np.ndarray,
+    spread_bps: np.ndarray,
+    prim_vol: np.ndarray,
+    sigma_d: np.ndarray,
+    n_names: int,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """BMLL ``fill_behaviour`` (daily) and ``book_30m`` rows for the primary listing of each name-day."""
+    r = component_rng(seed, "fill")
+    R = len(di)
+    theta = r.uniform(0.5, 1.5, n_names)[ji]  # the answer the calibration should recover
+    spread_px = np.maximum(spread_bps * px / 1e4, 0.01)
+    ticks = spread_px / 0.01
+    sig_px = sigma_d * px / np.sqrt(23_400.0)
+    cols: dict[str, np.ndarray] = {}
+    for side in ("Bid", "Ask"):
+        ex = 0.5 * prim_vol * np.exp(r.normal(0, 0.1, R))
+        s_exec = 80.0 * (1.0 + 1.5 / ticks) * np.exp(r.normal(0, 0.1, R))
+        q_ins = 1.6 * s_exec
+        ins = ex * 20.0 * np.exp(r.normal(0, 0.3, R))
+        dele = np.maximum(ins - ex, 0.0)
+        d1 = ex / 23_400.0 * 60.0 * (1.0 + 4.0 / ticks) * np.exp(r.normal(0, 0.3, R))  # ~1-5 min of flow
+        t_c = (3.0 + 20.0 / ticks) * np.exp(r.normal(0, 0.2, R))
+        lam = ex / 23_400.0
+        k = lam * 60.0 / (2.0 * s_exec)
+        cols[f"ExecutedVolume|{side}"] = np.round(ex)
+        cols[f"ExecutedCount|{side}"] = np.round(ex / s_exec)
+        cols[f"InsertVolume|{side}"] = np.round(ins)
+        cols[f"InsertCount|{side}"] = np.round(ins / q_ins)
+        cols[f"DeleteVolume|{side}"] = np.round(dele)
+        cols[f"MeanRestingTime|{side}Cancelled1"] = t_c
+        cols[f"MeanRestingTime|{side}Filled1"] = t_c * 4.0
+        for lv in range(1, 6):
+            depth = d1 * DEPTH_CUM[lv - 1]
+            qa = theta * depth
+            pq = _gamma_tail(k, (qa + q_ins) / (2.0 * s_exec))
+            # quotes move less than a 1-second Brownian mid: psi = 0.3 (the model calibrates its own)
+            ptt = np.minimum(1.0, 2.0 * _phi(-(spread_px + (lv - 1) * 0.01) / (0.3 * sig_px * np.sqrt(60.0))))
+            cols[f"TWALiquidityAroundBBO|{side}{lv}LevelsShares"] = np.round(depth)
+            cols[f"FillProbability|{side}{lv}"] = np.clip(1.0 - (1.0 - ptt) * (1.0 - pq), 0.0, 1.0)
+    cols["Spread|AbsTWATicks"] = ticks
+    fp1 = 0.5 * (cols["FillProbability|Bid1"] + cols["FillProbability|Ask1"])
+    cols["EBBOOrderPercentage|Filled"] = 100.0 * 0.5 * fp1
+    cols["EBBOOrderPercentage|Partial"] = np.full(R, 8.0)
+    cols["EBBOOrderPercentage|Cancelled"] = 100.0 - cols["EBBOOrderPercentage|Filled"] - 8.0
+    keep = r.random(R) >= 0.003  # a few missing name-days: the loader carries the last day forward
+    dates = pl.Series([sessions[i] for i in di], dtype=pl.Date)
+    fb = pl.DataFrame({"ListingId": lid, "Date": dates, **cols}).filter(pl.Series(keep))
+
+    # 30-minute buckets, last BOOK_30M_SESSIONS sessions
+    w = np.add.reduceat(VOLUME_CURVE, np.arange(0, N_MINUTES, 30))
+    recent = di >= len(sessions) - BOOK_30M_SESSIONS
+    idx = np.flatnonzero(recent)
+    nb = len(w)
+    rep = np.repeat(idx, nb)
+    b = np.tile(np.arange(nb), len(idx))
+    noise = np.exp(r.normal(0, 0.1, len(rep)))
+    bk = pl.DataFrame(
+        {
+            "ListingId": lid[rep],
+            "Date": dates.gather(rep),
+            "Bucket": b.astype(np.int64),
+            "ExecutedVolume|Bid": np.round(cols["ExecutedVolume|Bid"][rep] * w[b] * noise),
+            "ExecutedVolume|Ask": np.round(cols["ExecutedVolume|Ask"][rep] * w[b] / noise),
+            "DeleteVolume|Bid": np.round(cols["DeleteVolume|Bid"][rep] * w[b]),
+            "DeleteVolume|Ask": np.round(cols["DeleteVolume|Ask"][rep] * w[b]),
+            "LiquidityAroundBBO|Bid1LevelsShares": np.round(
+                cols["TWALiquidityAroundBBO|Bid1LevelsShares"][rep] * DEPTH_30M[b] * noise
+            ),
+            "LiquidityAroundBBO|Ask1LevelsShares": np.round(
+                cols["TWALiquidityAroundBBO|Ask1LevelsShares"][rep] * DEPTH_30M[b] / noise
+            ),
+            "Spread|AbsTWATicks": ticks[rep] * SPREAD_30M[b],
+        }
+    )
+    return fb, bk
 
 
 @dataclass
@@ -700,6 +809,21 @@ def generate(seed: int = 20260321, start: date = DATA_START, end: date = DATA_EN
     )
     ct = ct.with_columns(pl.col("TradeVolume").fill_nan(None)).drop_nulls("TradeVolume")
 
+    # ------------------------------------------------------------------ BMLL fill behaviour
+    prim_share = base_mix[ji, prim_pos[ji]]
+    fill_b, book30 = _fill_behaviour(
+        seed,
+        sessions,
+        primary_lid[ji],
+        di,
+        ji,
+        prc[di, ji],
+        spread_bps[di, ji],
+        cont_vol[di, ji] * prim_share,
+        vol_intraday[di, ji],
+        N,
+    )
+
     tables = {
         ("crsp", "dsf_v2"): dsf,
         ("crsp", "stksecurityinfohist"): secinfo,
@@ -712,5 +836,7 @@ def generate(seed: int = 20260321, start: date = DATA_START, end: date = DATA_EN
         ("bmll", "daily_analytics"): da,
         ("bmll", "classified_trades"): ct,
         ("bmll", "auction_imbalance"): imb,
+        ("bmll", "fill_behaviour"): fill_b,
+        ("bmll", "book_30m"): book30,
     }
     return SyntheticWorld(tables=tables, sessions=sessions, permnos=permnos, seed=seed)

@@ -117,3 +117,31 @@ def test_export_t2_needs(run_id) -> None:  # type: ignore[no-untyped-def]
     assert set(df.columns) == {"date", "permno", "listing_id", "sip_listing_id", "ticker"}
     assert df.height > 0 and df.drop_nulls("ticker").height > 0
     assert df.select("date", "permno").is_unique().all()
+
+
+def test_fill_probability_endpoint(client, run_id) -> None:  # type: ignore[no-untyped-def]
+    import time
+
+    off = client.get(f"/api/runs/{run_id}/tca/fill").json()
+    assert off["available"] is False and off["model"] == "always"
+    cfg = {
+        "window": WINDOW.model_dump(mode="json"),
+        "initial_aum": 1e9,
+        "name": "api fill test",
+        "fill": {"model": "queue"},
+    }
+    h = {"x-simp-user": "tanish"}
+    chk = client.post("/api/runs/check", json=cfg, headers=h).json()
+    assert any(c["name"] == "fill model" and c["ok"] for c in chk["checks"])
+    rid = client.post("/api/runs", json=cfg, headers=h).json()["run_id"]
+    for _ in range(600):
+        s = client.get(f"/api/runs/{rid}").json()
+        if s["status"] in ("DONE", "FAILED"):
+            break
+        time.sleep(0.5)
+    assert s["status"] == "DONE", s.get("error")
+    f = client.get(f"/api/runs/{rid}/tca/fill").json()
+    assert f["available"] and f["model"] == "queue" and f["calibration"]
+    assert 0 <= f["total"]["fill_rate"] <= 1
+    t = client.get(f"/api/runs/{rid}/tca", params={"group_by": "main_strategy"}).json()
+    assert t["groups"]

@@ -112,6 +112,8 @@ def register_bmll(
         "classified_trades",
         "auction_imbalance",
         "trades_plus_minute",
+        "fill_behaviour",
+        "book_30m",
     ):
         if only and ds not in only:
             continue
@@ -395,7 +397,7 @@ def replay_cmd(run_id: str) -> None:
 @app.command("study")
 def study_cmd(
     kind: str = typer.Argument(
-        ..., help="counterfactual_chain | dividend_rule | exclusions | cost_params | flow_regime"
+        ..., help="counterfactual_chain | dividend_rule | exclusions | cost_params | flow_regime | fill_model"
     ),
     preset: str = "index_t1_flows",
 ) -> None:
@@ -438,6 +440,58 @@ def lab_t3(run_id: str, top: int = 50) -> None:
     p = Path(f"t3_job_{run_id}.json")
     p.write_text(json.dumps(spec, indent=1, default=str))
     typer.echo(f"wrote {p}: submit inside the Data Lab with bmll.compute.create_job")
+
+
+@lab_app.command("fill-sample-plan")
+def lab_fill_sample_plan(
+    names: int = typer.Option(48, help="names, split evenly over 4 tick-size x ADV strata"),
+    days: int = typer.Option(24, help="sessions: rebalance days, high-volatility days, then ordinary ones"),
+    start: str = typer.Option("2025-07-01"),
+    end: str = typer.Option("2026-06-30"),
+    run: str = typer.Option(None, help="take the names this run traded most first"),
+    out: Path = typer.Option(Path("fill_l3_plan.csv")),
+) -> None:
+    """Write the stratified (ticker, mic, date) plan for the L3 pull (docs/fill-probability-data.md, B3)."""
+    from datetime import date
+
+    from simp.data.fill_sample import sample_plan
+    from simp.data.lake.store import Lake
+    from simp.data.market import load_market
+    from simp.runs.orchestrator import latest_snapshot
+
+    lake = Lake()
+    snap = latest_snapshot()
+    md = load_market(snap, str(lake.root))
+    traded: dict[int, float] = {}
+    if run:
+        from sqlalchemy import text
+
+        from simp.db.session import get_engine
+
+        with get_engine().connect() as c:
+            for p, n in c.execute(
+                text("select permno, sum(exec_notional) from tca_order where run_id=:r group by permno"),
+                {"r": run},
+            ):
+                traded[int(p)] = float(n or 0)
+    plan = sample_plan(
+        md,
+        lake.read(snap, "derived", "security_map"),
+        date.fromisoformat(start),
+        date.fromisoformat(end),
+        names,
+        days,
+        traded,
+    )
+    plan.write_csv(out)
+    by = plan.group_by("stratum").agg(plan_n=plan["permno"].n_unique()) if plan.height else plan
+    typer.echo(
+        f"wrote {out}: {plan.height} ticker-days, {plan['permno'].n_unique() if plan.height else 0} names, "
+        f"{plan['date'].n_unique() if plan.height else 0} sessions ({md.data_label} snapshot {snap[:12]})"
+    )
+    for r in by.iter_rows(named=True):
+        typer.echo(f"  {r['stratum']}: {r['plan_n']} names")
+    typer.echo("next: connectors/bmll_puller -> uv run python l3_tools.py estimate --plan <this file>")
 
 
 # ------------------------------------------------------------------ services

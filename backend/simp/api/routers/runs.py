@@ -127,6 +127,22 @@ def check(cfg: dict[str, Any], _: User = Depends(current_user)) -> dict[str, Any
             )
     else:
         add("execution model", True, f"{c.execution_model} available on {label} data")
+    if c.fill.model != "always":
+        man = lake.snapshot(snap)["manifests"]
+        has, has30 = "derived/fill_daily" in man, "derived/book_30m" in man
+        add(
+            "fill model",
+            True,
+            f"{c.fill.model}: BMLL fill behaviour in this snapshot"
+            + (" with 30-minute buckets" if has30 else " (daily only: time of day follows the volume curve)")
+            if has
+            else f"{c.fill.model}: no BMLL fill behaviour in this snapshot, so priors are used and every "
+            "posting is flagged NO_BMLL_FILL_DATA",
+            None
+            if has
+            else "puller.py --fill --fill-30m, `simp data register-bmll`, then re-pull "
+            "(docs/live-data-setup.md, Fill behaviour)",
+        )
     md_dates = lake.partition_dates("derived", "market_daily")
     add(
         "BMLL daily figures",

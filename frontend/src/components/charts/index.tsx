@@ -296,6 +296,53 @@ export function IntradayChart({ chart, fills, decision, arrival }: { chart: { mi
   return <EChart option={option} height={260} ariaLabel="Intraday mid price with decision, arrival, VWAP, close and fills" />;
 }
 
+/* ---------------------------------------------------------------- Fill probability: calibration */
+export function FillCalibration({ bins }: { bins: { lo: number; hi: number; n: number; posted_qty: number; predicted: number | null; realised: number | null }[] }) {
+  const option = React.useCallback(
+    (t: Theme): EChartsOption => {
+      const maxQ = Math.max(1, ...bins.map((b) => b.posted_qty));
+      return {
+        grid: { left: 52, right: 16, top: 16, bottom: 44 },
+        tooltip: {
+          trigger: "item",
+          formatter: (p: any) => {
+            const b = bins[p.dataIndex];
+            if (!b) return "";
+            return `<b>predicted ${b.lo.toFixed(1)}–${b.hi.toFixed(1)}</b><br/>predicted ${((b.predicted ?? 0) * 100).toFixed(1)}% · realised ${((b.realised ?? 0) * 100).toFixed(1)}%<br/>${b.n} postings · ${Math.round(b.posted_qty).toLocaleString()} shares`;
+          },
+        },
+        xAxis: { type: "value", min: 0, max: 1, name: "predicted fill rate", nameLocation: "middle", nameGap: 26, ...axisStyle(t), axisLabel: { ...axisStyle(t).axisLabel, formatter: (v: number) => `${Math.round(v * 100)}%` } },
+        yAxis: { type: "value", min: 0, max: 1, name: "realised", ...axisStyle(t), axisLabel: { ...axisStyle(t).axisLabel, formatter: (v: number) => `${Math.round(v * 100)}%` } },
+        series: [
+          { type: "scatter", color: CATEGORICAL[t][0], symbolSize: (v: number[]) => 6 + 22 * Math.sqrt((v[2] ?? 0) / maxQ), data: bins.map((b) => [b.predicted, b.realised, b.posted_qty]) },
+          { type: "line", silent: true, showSymbol: false, lineStyle: { type: "dashed", width: 1, color: INK[t].muted }, data: [[0, 0], [1, 1]] },
+        ],
+      };
+    },
+    [bins],
+  );
+  return <EChart option={option} height={260} ariaLabel="Predicted versus realised passive fill rate by predicted-probability bin; the dashed diagonal is perfect calibration" />;
+}
+
+/* ---------------------------------------------------------------- Fill probability: realised vs predicted by group */
+export function FillRateBars({ groups, label }: { groups: { key: string; fill_rate: number | null; pred_fill_rate: number | null; posted_qty: number; postings: number }[]; label: string }) {
+  const option = React.useCallback(
+    (t: Theme): EChartsOption => ({
+      legend: { data: ["Realised", "Predicted"] },
+      grid: { left: 52, right: 16, top: 32, bottom: 44 },
+      tooltip: { trigger: "axis", axisPointer: { type: "shadow" }, valueFormatter: (v) => `${(Number(v) * 100).toFixed(1)}%` },
+      xAxis: { type: "category", data: groups.map((g) => g.key), name: label, nameLocation: "middle", nameGap: 28, ...axisStyle(t) },
+      yAxis: { type: "value", min: 0, max: 1, ...axisStyle(t), axisLabel: { ...axisStyle(t).axisLabel, formatter: (v: number) => `${Math.round(v * 100)}%` } },
+      series: [
+        { name: "Realised", type: "bar", barMaxWidth: 18, color: CATEGORICAL[t][0], itemStyle: { borderRadius: [3, 3, 0, 0] }, data: groups.map((g) => g.fill_rate) },
+        { name: "Predicted", type: "bar", barMaxWidth: 18, color: CATEGORICAL[t][1], itemStyle: { borderRadius: [3, 3, 0, 0] }, data: groups.map((g) => g.pred_fill_rate) },
+      ],
+    }),
+    [groups, label],
+  );
+  return <EChart option={option} height={240} ariaLabel={`Passive fill rate, realised and predicted, by ${label}`} />;
+}
+
 /* ---------------------------------------------------------------- Sparkline (SVG, for tiles) */
 export function Sparkline({ values, className }: { values: number[]; className?: string }) {
   if (values.length < 2) return <div className={className} />;

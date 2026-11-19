@@ -8,7 +8,13 @@ from typing import Any
 import polars as pl
 import structlog
 
-from simp.data.derived import build_mapping, build_market_daily, build_venue_share
+from simp.data.derived import (
+    build_book_30m,
+    build_fill_daily,
+    build_mapping,
+    build_market_daily,
+    build_venue_share,
+)
 from simp.data.lake.store import Lake
 from simp.errors import DataMissingError
 
@@ -21,7 +27,11 @@ DAILY = {
     ("bmll", "daily_analytics"): "Date",
     ("bmll", "classified_trades"): "Date",
     ("bmll", "auction_imbalance"): "Date",
+    ("bmll", "fill_behaviour"): "Date",
+    ("bmll", "book_30m"): "Date",
     ("derived", "market_daily"): "date",
+    ("derived", "fill_daily"): "date",
+    ("derived", "book_30m"): "date",
 }
 
 SNAPSHOT_DATASETS = [
@@ -36,6 +46,15 @@ SNAPSHOT_DATASETS = [
     ("derived", "security_map"),
     ("derived", "market_daily"),
     ("derived", "venue_share"),
+    ("derived", "fill_daily"),
+    ("derived", "book_30m"),
+]
+# Datasets a snapshot includes only when they have been pulled (the run falls back without them).
+OPTIONAL_DATASETS = [
+    ("vendor", "sp500_tr"),
+    ("bmll", "trades_plus_minute"),  # T2 tick replay
+    ("derived", "fill_daily"),  # fill models (BMLL fill behaviour)
+    ("derived", "book_30m"),  # fill models, time of day
 ]
 
 
@@ -76,6 +95,15 @@ def build_derived(
     lake.write(
         "derived", "venue_share", vs, date_col=None, query_args=args, sdk_version="simp", data_label=label
     )
+    for name, frame in (
+        ("fill_daily", build_fill_daily(raw, res.security_map)),
+        ("book_30m", build_book_30m(raw, res.security_map)),
+    ):
+        if frame is not None:
+            lake.write(
+                "derived", name, frame, date_col="date", query_args=args, sdk_version="simp", data_label=label
+            )
+            log.info("lake.write", source="derived", dataset=name, rows=frame.height)
     q = lake.root / "derived" / "security_map" / "review_queue.parquet"
     res.review_queue.write_parquet(q)
     return res.review_queue
@@ -141,9 +169,23 @@ def pull_live(lake: Lake, start: date, end: date, *, reuse_crsp: bool = False) -
         c = CONTRACTS[("bmll", "auction_imbalance")]
         imb = pl.DataFrame(schema=dict(c.columns))
     raw[("bmll", "auction_imbalance")] = imb
+    for ds in ("fill_behaviour", "book_30m"):  # fill-model inputs: optional (puller --fill)
+        if (df := _latest(lake, "bmll", ds)) is not None:
+            raw[("bmll", ds)] = df
     build_derived(lake, raw, "CRSP+BMLL", {"start": str(start), "end": str(end)})
-    optional = [("vendor", "sp500_tr"), ("bmll", "trades_plus_minute")]  # T2 needs the latter
+    if ("bmll", "fill_behaviour") not in raw:
+        log.info("fill.inputs_missing", hint="puller.py --fill, then simp data register-bmll")
     return lake.create_snapshot(
-        [d for d in SNAPSHOT_DATASETS if d not in optional]
-        + [d for d in optional if lake.latest_manifest(*d)]
+        [d for d in SNAPSHOT_DATASETS if d not in OPTIONAL_DATASETS]
+        + [d for d in OPTIONAL_DATASETS if _in_this_pull(lake, d, raw)]
     )
+
+
+def _in_this_pull(lake: Lake, d: tuple[str, str], raw: dict[tuple[str, str], pl.DataFrame]) -> bool:
+    """Optional datasets join the snapshot when present; derived fill tables only when this pull's
+    raw inputs had fill data (an older fill_daily must not be paired with new market data)."""
+    if d == ("derived", "fill_daily"):
+        return ("bmll", "fill_behaviour") in raw
+    if d == ("derived", "book_30m"):
+        return ("bmll", "book_30m") in raw
+    return lake.latest_manifest(*d) is not None

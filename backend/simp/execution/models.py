@@ -6,6 +6,13 @@ T1  daily data    — MOC: close auction price + auction impact; algos: interval
 T2  tick replay   — algo slices fill against interval prints, capped at 10% of each interval's
                     volume; aggressive slices pay the prevailing half spread; leftovers expire
 T3  BMLL simulator — bmll2.simulation inside the Data Lab only (raises outside it)
+
+Fill models (``RunConfig.fill``, simp/execution/fill_prob.py) change T1 and T2 continuous
+trading only. With ``always`` (the default) the code paths below are the original ones. Otherwise
+a passive posting fills with the model's probability; the spread becomes explicit (a passive fill
+earns the half spread, an aggressive one pays it), and an unfilled remainder crosses the spread
+when the posting's horizon ends (``unfilled: cross``) or is left to expire (``unfilled: expire``).
+LOC orders fill only when the auction price is at or inside their limit.
 """
 
 from __future__ import annotations
@@ -17,7 +24,7 @@ from datetime import time, timedelta
 
 import numpy as np
 
-from simp.config.run_config import CostModelParams
+from simp.config.run_config import CostModelParams, FillModelParams
 from simp.data.market import VENUES, MarketData
 from simp.desk.reference import VENUES as VENUE_REF
 from simp.domain.enums import (
@@ -34,6 +41,7 @@ from simp.domain.enums import (
 from simp.domain.ids import IdFactory
 from simp.domain.records import ChildOrder, Fill, TraderOrder
 from simp.errors import ExecutionModelUnavailable
+from simp.execution.fill_prob import TICK, FillModel, Posting, make_fill_model, model_label
 from simp.execution.impact import arrival_is_bps, auction_impact_bps, participation_impact_bps
 from simp.execution.intraday import IntradayService, minutes_from_open, ts_at
 from simp.rng import component_rng
@@ -74,9 +82,17 @@ class Executor:
         ids: IdFactory,
         run_id: str,
         seed: int,
+        fill: FillModelParams | None = None,
     ) -> None:
         self.md, self.intra, self.model, self.cost, self.ids = md, intraday, model, cost, ids
         self.run_id, self.seed = run_id, seed
+        self.fillp = fill or FillModelParams()
+        self.fill_model: FillModel | None = (
+            make_fill_model(self.fillp, md, intraday)
+            if model in (ExecutionModel.T1, ExecutionModel.T2)
+            else None
+        )
+        self.fill_label = model_label(self.fillp)
         if model == ExecutionModel.T3:
             raise ExecutionModelUnavailable(
                 "T3 runs bmll2.simulation (PriceTimeExchange + HistoricalActor/HistoricalAuctionActor, "
@@ -179,6 +195,8 @@ class Executor:
             if o.strategy in (Strategy.MOC, Strategy.LOC):
                 moc_q[(self.md.j(o.permno), side_sign(o.side))] += o.quantity
         rng = component_rng(self.seed, "execution", self.md.sessions[i])
+        # separate stream: fill draws never move the execution stream's draws
+        frng = component_rng(self.seed, "fill", self.md.sessions[i]) if self.fill_model else rng
         for o in orders:
             j = self.md.j(o.permno)
             if not math.isfinite(float(self.md.prc[i, j])):
@@ -195,7 +213,9 @@ class Executor:
             elif o.strategy in (Strategy.MOC, Strategy.LOC):
                 c, f = self._auction(o, i, j, moc_q[(j, side_sign(o.side))])
             elif self.model == ExecutionModel.T2:
-                c, f = self._t2(o, i, j, rng)
+                c, f = self._t2(o, i, j, rng, frng)
+            elif self.fill_model is not None:
+                c, f = self._t1_fill(o, i, j, rng, frng)
             else:
                 c, f = self._t1_continuous(o, i, j, rng)
             filled = sum(x.quantity for x in f)
@@ -316,6 +336,9 @@ class Executor:
         same = (md.imbalance[i, j] > 0 and s > 0) or (md.imbalance[i, j] < 0 and s < 0)
         dp = auction_impact_bps(q_agg, v_auc, self._sigma(i, j), bool(same), self.cost)
         px = p_auc * (1 + s * dp / 1e4)
+        limit = o.params.get("limit")
+        if o.strategy == Strategy.LOC and limit is not None and s * (px - float(limit)) > 1e-9:
+            return [ch], []  # the auction cleared outside the limit: the LOC does not execute
         ref: dict[str, object] = {
             "auction_price": p_auc,
             "auction_volume": v_auc,
@@ -399,9 +422,129 @@ class Executor:
             )
         return children, fills
 
+    # ------------------------------------------------------------------ continuous with a fill model (T1)
+    def _t1_fill(
+        self, o: TraderOrder, i: int, j: int, rng: np.random.Generator, frng: np.random.Generator
+    ) -> tuple[list[ChildOrder], list[Fill]]:
+        """T1 slices with uncertain passive fills. The schedule, venues and the passive/aggressive
+        choice use the same draws as ``_t1_continuous`` (so a fill-model study changes only the fill
+        outcomes); the impact is the participation term and the spread is charged per fill."""
+        md, fm, fp = self.md, self.fill_model, self.fillp
+        assert fm is not None  # noqa: S101 - type narrowing only
+        s = side_sign(o.side)
+        imp = participation_impact_bps(o.quantity, self._adv(i, j), self._sigma(i, j), self.cost)
+        minutes, qty, venues = self._slices(o, i, j, rng)
+        end_m = min(minutes_from_open(self.intra.local(o.end_ts).time()), 389.99)
+        model = f"T1_{o.strategy}"
+        children: list[ChildOrder] = []
+        fills: list[Fill] = []
+
+        def quote(minute: float) -> tuple[dict[str, float], float, float]:
+            ref = self._ref(i, j, minute)
+            return ref, ref["mid"] * (1 + s * imp / 1e4), ref["ask"] - ref["mid"]
+
+        def cross(venue: str, q: float, minute: float, extra: dict[str, object]) -> ChildOrder:
+            ref, mid, half = quote(minute)
+            px = mid + s * half
+            ch = self._child(
+                o, venue, str(OrderType.LIMIT), q, minute - 0.01, str(Tif.IOC), round(px * (1 + s * 0.002), 2)
+            )
+            children.append(ch)
+            fills.append(
+                self._fill(
+                    o,
+                    ch,
+                    minute,
+                    px,
+                    q,
+                    str(Liquidity.REMOVE),
+                    str(MarketState.CONTINUOUS_TRADING),
+                    model,
+                    {**ref, "impact_bps": round(imp, 4), "fill_model": self.fill_label, **extra},
+                )
+            )
+            return ch
+
+        for m_, q_, v in zip(minutes, qty, venues, strict=True):
+            m, q = float(m_), float(q_)
+            dark = v == "DARK"
+            passive = dark or rng.random() < fp.passive_share  # same draw as the ADD flip of _t1_continuous
+            tau = min(fp.horizon_s, (end_m - m) * 60.0)
+            if not passive or tau <= 0:
+                cross(md.primary[j] if dark else v, q, m, {})
+                continue
+            ref, mid, half = quote(m)
+            level = 1 if dark else fp.level
+            limit = mid if dark else round(mid - s * (half + (level - 1) * TICK), 2)
+            post = Posting(i, j, s, q, m * 60.0, tau, level, dark)
+            est = fm.estimate(post)
+            got = fm.sample(post, est, frng)
+            ch = self._child(
+                o,
+                v,
+                str(OrderType.MIDPOINT_PEG if dark else OrderType.LIMIT),
+                q,
+                m - 0.05,
+                str(Tif.DAY),
+                None if dark else limit,
+            )
+            ch.fill_estimate = {
+                "model": self.fill_label,
+                "level": level,
+                "horizon_s": round(tau, 3),
+                "dark": dark,
+                "postings": [[round(m, 3), q, round(est.p_full, 6), round(est.e_frac, 6), got.filled]],
+                **est.as_json(),
+            }
+            children.append(ch)
+            if got.filled > 0:
+                tf = m + got.seconds / 60.0
+                px = quote(tf)[1] if dark else limit
+                fills.append(
+                    self._fill(
+                        o,
+                        ch,
+                        tf,
+                        px,
+                        got.filled,
+                        str(Liquidity.MIDPOINT if dark else Liquidity.ADD),
+                        str(MarketState.CONTINUOUS_TRADING),
+                        model,
+                        {
+                            **self._ref(i, j, tf),
+                            "impact_bps": round(imp, 4),
+                            "fill_model": self.fill_label,
+                            "p_fill": round(est.p_full, 6),
+                            "fill_how": got.how,
+                            "rest_s": round(got.seconds, 3),
+                            "limit": limit,
+                        },
+                    )
+                )
+            rest = q - got.filled
+            if rest > 0 and fp.unfilled == "cross":
+                tc = min(m + tau / 60.0, end_m)
+                c2 = cross(
+                    md.primary[j] if dark else v,
+                    rest,
+                    tc,
+                    {"cleanup_of": ch.child_order_id, "missed_limit": limit},
+                )
+                c2.fill_estimate = {
+                    "model": self.fill_label,
+                    "cleanup_of": ch.child_order_id,
+                    "missed_limit": limit,
+                }
+        return children, fills
+
     # ------------------------------------------------------------------ T2
     def _t2(
-        self, o: TraderOrder, i: int, j: int, rng: np.random.Generator
+        self,
+        o: TraderOrder,
+        i: int,
+        j: int,
+        rng: np.random.Generator,
+        frng: np.random.Generator | None = None,
     ) -> tuple[list[ChildOrder], list[Fill]]:
         md = self.md
         s = side_sign(o.side)
@@ -417,6 +560,8 @@ class Executor:
         w = ivol[a:b] / ivol[a:b].sum() if ivol[a:b].sum() > 0 else curve[a:b] / curve[a:b].sum()
         target = np.cumsum(o.quantity * w)
         done = 0.0
+        fm, fp = self.fill_model, self.fillp
+        missed = 0.0  # fill models: quantity a passive posting missed, crossed next minute
         children: list[ChildOrder] = []
         fills: list[Fill] = []
         bucket: ChildOrder | None = None
@@ -439,6 +584,11 @@ class Executor:
             if q <= 0:
                 continue
             behind = (target[k] - done - q) > 0 or want > cap
+            if fm is not None:
+                # with a fill model, "behind" means at least one whole share behind schedule (the
+                # original test is true for any fractional remainder, so nearly every lit slice
+                # crossed); a missed posting is caught up aggressively
+                behind = (target[k] - done - q) >= 1 or want > cap or (missed > 0 and fp.unfilled == "cross")
             ref = self._ref(i, j, m + 0.5)
             half = ref["ask"] - ref["mid"]
             liq = (
@@ -449,17 +599,51 @@ class Executor:
                 else Liquidity.ADD
             )
             px = ref["mid"] + (s * half if liq == Liquidity.REMOVE else 0.0)
+            minute = m + 0.5
+            extra: dict[str, object] = {}
+            if fm is not None and liq != Liquidity.REMOVE:
+                dark = liq == Liquidity.MIDPOINT
+                level = 1 if dark else fp.level
+                post = Posting(i, j, s, q, m * 60.0, min(fp.horizon_s, 60.0), level, dark)
+                est = fm.estimate(post)
+                got = fm.sample(post, est, frng if frng is not None else rng)
+                fe = bucket.fill_estimate or {
+                    "model": self.fill_label,
+                    "level": level,
+                    "horizon_s": post.horizon_s,
+                    "dark": dark,
+                    "postings": [],
+                    "source": est.source,
+                }
+                fe["postings"].append([float(m), q, round(est.p_full, 6), round(est.e_frac, 6), got.filled])
+                if est.flags:
+                    fe["flags"] = sorted(set(fe.get("flags", [])) | set(est.flags))
+                bucket.fill_estimate = fe
+                missed = q - got.filled
+                if got.filled <= 0:
+                    continue
+                q, minute = got.filled, m + got.seconds / 60.0
+                ref_q = self._ref(i, j, m)  # quotes when the order was posted
+                px = (
+                    ref_q["mid"]
+                    if dark
+                    else round(ref_q["mid"] - s * (ref_q["ask"] - ref_q["mid"] + (level - 1) * TICK), 2)
+                )
+                extra = {"fill_model": self.fill_label, "p_fill": round(est.p_full, 6), "fill_how": got.how}
+            elif fm is not None:
+                missed = max(missed - q, 0.0)
+                extra = {"fill_model": self.fill_label}
             fills.append(
                 self._fill(
                     o,
                     bucket,
-                    m + 0.5,
+                    minute,
                     px,
                     q,
                     str(liq),
                     str(MarketState.CONTINUOUS_TRADING),
                     "T2_REPLAY",
-                    {**ref, "interval_volume": float(ivol[m]), "cap": cap, "flags": flags},
+                    {**ref, "interval_volume": float(ivol[m]), "cap": cap, "flags": flags, **extra},
                 )
             )
             done += q

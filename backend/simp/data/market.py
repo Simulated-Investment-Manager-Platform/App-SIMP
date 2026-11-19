@@ -82,6 +82,32 @@ class CorpAction:
 
 
 @dataclass
+class FillInputs:
+    """BMLL fill-behaviour inputs of the fill models (simp/execution/fill_prob.py), as dense
+    float32 arrays (session x name [x side x level]); side 0 = bid (rests a passive buy), 1 = ask.
+    A name-day without a row carries the last available day forward (up to ``CARRY_SESSIONS``);
+    ``day_ok`` marks the days that had their own row."""
+
+    fp: np.ndarray  # (D, N, 2, 5) FillProbability within 60 s, 0..1
+    depth: np.ndarray  # (D, N, 2, 5) shares on the best L levels (time-weighted)
+    exec_vol: np.ndarray  # (D, N, 2) executed volume of resting orders
+    exec_cnt: np.ndarray  # (D, N, 2)
+    ins_vol: np.ndarray  # (D, N, 2)
+    ins_cnt: np.ndarray  # (D, N, 2)
+    del_vol: np.ndarray  # (D, N, 2)
+    rest_cxl: np.ndarray  # (D, N, 2) mean resting time (s) of cancelled level-1 orders
+    spread_ticks: np.ndarray  # (D, N)
+    day_ok: np.ndarray  # (D, N) bool
+    # 30-minute buckets per session index: (N, 13, 5) = exec_bid, exec_ask, depth_bid1, depth_ask1, spread_ticks
+    book: dict[int, np.ndarray] = field(default_factory=dict)
+    hash: str = ""
+
+    @property
+    def sessions_with_book(self) -> int:
+        return len(self.book)
+
+
+@dataclass
 class MarketData:
     snapshot: str
     data_label: str
@@ -127,6 +153,8 @@ class MarketData:
     bars: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=dict)
     # T2 runs on live data: session index -> bars from the on-demand Trades Plus cache (or None)
     bar_loader: Callable[[int], tuple[np.ndarray, np.ndarray, np.ndarray] | None] | None = None
+    # BMLL fill behaviour (fill models); None when the snapshot has no derived/fill_daily
+    fill: FillInputs | None = None
     _horizon: int | None = None
 
     @property
@@ -336,6 +364,78 @@ def load_market(snapshot: str, lake_root: str | None = None) -> MarketData:
         delisted=delisted,
         data_seed=data_seed,
         bars=_load_bars(lake, snapshot, dpos, pos),
+        fill=_load_fill(lake, snapshot, dpos, pos),
+    )
+
+
+CARRY_SESSIONS = 20
+
+
+def _ffill(a: np.ndarray, limit: int) -> np.ndarray:
+    """Carry the last finite value forward along axis 0 for at most ``limit`` steps (never backward)."""
+    out = a.copy()
+    age = np.where(np.isfinite(out[0]), 0, limit + 1)
+    for d in range(1, out.shape[0]):
+        cur = out[d]
+        miss = ~np.isfinite(cur)
+        age = np.where(miss, age + 1, 0)
+        use = miss & (age <= limit)
+        cur[use] = out[d - 1][use]
+    return out
+
+
+def _load_fill(lake: Lake, snapshot: str, dpos: dict[date, int], pos: dict[int, int]) -> FillInputs | None:
+    man = lake.snapshot(snapshot)["manifests"]
+    if "derived/fill_daily" not in man:
+        return None
+    D, N = len(dpos), len(pos)
+    df = lake.read(snapshot, "derived", "fill_daily")
+    df = df.filter(pl.col("permno").is_in(list(pos)) & pl.col("date").is_in(list(dpos)))
+    di = np.array([dpos[d] for d in df["date"].to_list()], dtype=int)
+    ji = np.array([pos[int(p)] for p in df["permno"].to_list()], dtype=int)
+
+    def A(col: str) -> np.ndarray:
+        m = np.full((D, N), np.nan, dtype=np.float32)
+        if col in df.columns and df.height:
+            m[di, ji] = df[col].cast(pl.Float64).fill_null(np.nan).to_numpy().astype(np.float32)
+        return _ffill(m, CARRY_SESSIONS)
+
+    def sides(stem: str) -> np.ndarray:
+        return np.stack([A(f"{stem}_bid"), A(f"{stem}_ask")], axis=-1)
+
+    def levels(stem: str) -> np.ndarray:
+        return np.stack(
+            [np.stack([A(f"{stem}_{s}{lv}") for lv in range(1, 6)], axis=-1) for s in ("bid", "ask")], axis=2
+        )
+
+    day_ok = np.zeros((D, N), bool)
+    day_ok[di, ji] = True
+    book: dict[int, np.ndarray] = {}
+    if "derived/book_30m" in man:
+        bk = lake.read(snapshot, "derived", "book_30m")
+        bk = bk.filter(pl.col("permno").is_in(list(pos)) & pl.col("date").is_in(list(dpos)))
+        cols = ["exec_bid", "exec_ask", "depth_bid1", "depth_ask1", "spread_ticks"]
+        for (d,), part in bk.group_by(["date"]):
+            arr = np.full((N, 13, len(cols)), np.nan, dtype=np.float32)
+            j = np.array([pos[int(p)] for p in part["permno"].to_list()], dtype=int)
+            b = part["bucket"].to_numpy().astype(int)
+            for k, c in enumerate(cols):
+                arr[j, b, k] = part[c].cast(pl.Float64).fill_null(np.nan).to_numpy().astype(np.float32)
+            book[dpos[d]] = arr
+    h = man["derived/fill_daily"] + (man.get("derived/book_30m") or "")
+    return FillInputs(
+        fp=levels("fp"),
+        depth=levels("depth"),
+        exec_vol=sides("exec_vol"),
+        exec_cnt=sides("exec_cnt"),
+        ins_vol=sides("ins_vol"),
+        ins_cnt=sides("ins_cnt"),
+        del_vol=sides("del_vol"),
+        rest_cxl=sides("rest_cxl"),
+        spread_ticks=A("spread_ticks"),
+        day_ok=day_ok,
+        book=book,
+        hash=h,
     )
 
 

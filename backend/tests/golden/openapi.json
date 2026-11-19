@@ -3029,6 +3029,51 @@
     ]
    }
   },
+  "/api/runs/{run_id}/tca/fill": {
+   "get": {
+    "description": "Probability-of-fill TCA: passive postings, fill rate realised vs predicted (calibration\ntable), breakdowns by venue / strategy / broker / level / time of day / size, and the cost of\nnon-fills. From the run summary; runs from before fill models report ``available: false``.",
+    "operationId": "fill_probability_api_runs__run_id__tca_fill_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "run_id",
+      "required": true,
+      "schema": {
+       "title": "Run Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Fill Probability Api Runs  Run Id  Tca Fill Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Fill Probability",
+    "tags": [
+     "tca"
+    ]
+   }
+  },
   "/api/runs/{run_id}/tca/heatmap": {
    "get": {
     "operationId": "heatmap_api_runs__run_id__tca_heatmap_get",

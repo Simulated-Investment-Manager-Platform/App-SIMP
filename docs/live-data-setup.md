@@ -174,6 +174,34 @@ builds the spec; submit with `bmll.compute.create_job` inside the Lab):
   `simp data pull --source live --reuse-crsp ...` to rebuild the snapshot.
 - **T3** (`bmll2.simulation`) only runs inside the Lab. `uv run simp lab t3-job RUN_ID` writes the order list for it.
 
+### 5b. Fill behaviour (fill models, optional)
+
+The fill models (`fill.model: bmll_empirical | queue`, [fill-probability.md](fill-probability.md))
+read BMLL's order-book statistics for each name's primary listing. These are the same
+`bmll.time_series.query` calls as step 5, so no extra entitlement is needed if
+`available_metrics.csv` lists them. Run it after a full pull, against the same `--out` folder,
+because it reads `reference_listing.parquet` from there:
+
+```bash
+cd connectors/bmll_puller
+uv run python puller.py --fill --fill-30m --start 2022-03-01 --end 2026-07-31 --out ../../../lake_staging/bmll
+cd ../..
+uv run simp data register-bmll ../lake_staging/bmll --only fill_behaviour --only book_30m
+uv run simp data pull --source live --reuse-crsp --start 2022-03-01 --end 2026-07-31
+```
+
+| File | BMLL metrics | Used for |
+|---|---|---|
+| `fill_behaviour.parquet` (daily) | `FillProbability\|{Bid,Ask}{1..5}`, `TWALiquidityAroundBBO\|{Bid,Ask}{1..5}LevelsShares`, `ExecutedVolume/ExecutedCount/InsertVolume/InsertCount/DeleteVolume\|{Bid,Ask}`, `MeanRestingTime\|{Bid,Ask}{Cancelled,Filled}1`, `Spread\|AbsTWATicks`, `EBBOOrderPercentage\|{Filled,Partial,Cancelled}` | the 60 s fill probability (empirical model, queue calibration target), depth, execution rates, order sizes |
+| `book_30m.parquet` (30 min, `--fill-30m`) | `ExecutedVolume`, `DeleteVolume`, `LiquidityAroundBBO\|{Bid,Ask}1LevelsShares`, `Spread\|AbsTWATicks` | the time-of-day shape of execution rates and depth |
+
+The puller prints any metric the account doesn't have. The model then uses its prior for that
+input and flags the affected postings. `book_30m` is about 13 times the size of the daily pull.
+Skip `--fill-30m` to start with: without it, the time of day follows SIMP's volume curve. The 30M
+timestamps are mapped to buckets 0–12 (09:30 New York = 0). If BMLL stamps bucket ends, the puller
+detects it and shifts them. A snapshot built without fill data still runs fill models, on priors,
+and every posting is flagged `NO_BMLL_FILL_DATA`.
+
 ## 6. Register the BMLL files
 
 ```bash

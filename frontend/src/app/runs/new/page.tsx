@@ -171,12 +171,53 @@ export default function NewRun() {
           <div className="space-y-4">
             <div className="grid gap-2 sm:grid-cols-4">
               {[["T0", "Close proxy, zero cost (handoff baseline)"], ["T1", "Daily BMLL data + impact models"], ["T2", "Tick replay against interval prints"], ["T3", "bmll2.simulation (Data Lab only)"]].map(([m, d]) => (
-                <button key={m} onClick={() => set("execution_model", m)} className={cn("rounded-lg border p-3 text-left", cfg.execution_model === m ? "border-accent bg-accent/10" : "border-line hover:border-ink-3")}>
+                <button key={m} onClick={() => { set("execution_model", m); if (m === "T0" && cfg.fill) set("fill.model", "always"); }} className={cn("rounded-lg border p-3 text-left", cfg.execution_model === m ? "border-accent bg-accent/10" : "border-line hover:border-ink-3")}>
                   <div className="text-sm font-semibold">{m}</div>
                   <div className="mt-1 text-xs text-ink-2">{d}</div>
                 </button>
               ))}
             </div>
+            {cfg.fill && cfg.execution_model !== "T0" && (
+              <div className="space-y-3 rounded-lg border border-line p-3">
+                <div>
+                  <div className="text-sm font-semibold">Probability of fill</div>
+                  <div className="text-xs text-ink-2">How passive child orders fill in continuous trading (T1/T2). &ldquo;Always&rdquo; keeps the original behaviour, where every passive order fills.</div>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  {[
+                    ["always", "Always fill", "Every passive posting fills at once (no fill uncertainty)"],
+                    ["bmll_empirical", "BMLL empirical", "BMLL's daily 60 s FillProbability by side and level"],
+                    ["queue", "Queue model", "Queue depletion calibrated to BMLL; adds size, horizon and time of day"],
+                  ].map(([m, l, d]) => (
+                    <button key={m} onClick={() => set("fill.model", m)} className={cn("rounded-lg border p-3 text-left", cfg.fill.model === m ? "border-accent bg-accent/10" : "border-line hover:border-ink-3")}>
+                      <div className="text-sm font-semibold">{l}</div>
+                      <div className="mt-1 text-xs text-ink-2">{d}</div>
+                    </button>
+                  ))}
+                </div>
+                {cfg.fill.model !== "always" && (
+                  <div className="grid gap-4 sm:grid-cols-4">
+                    <Field label="Passive share" hint="share of lit slices posted passively first">
+                      <Input type="number" step="0.05" min={0} max={1} value={cfg.fill.passive_share} onChange={(e) => set("fill.passive_share", Number(e.target.value))} />
+                    </Field>
+                    <Field label="Book level" hint="1 = join the near touch">
+                      <Select className="h-9 w-full" value={cfg.fill.level} onChange={(e) => set("fill.level", Number(e.target.value))}>
+                        {[1, 2, 3, 4, 5].map((l) => <option key={l} value={l}>{l}</option>)}
+                      </Select>
+                    </Field>
+                    <Field label="Horizon (s)" hint="rest before cleanup; 60 s = BMLL's horizon">
+                      <Input type="number" step="10" min={1} max={1800} value={cfg.fill.horizon_s} onChange={(e) => set("fill.horizon_s", Number(e.target.value))} />
+                    </Field>
+                    <Field label="Unfilled quantity" hint="cross the spread, or leave it to expire">
+                      <Select className="h-9 w-full" value={cfg.fill.unfilled} onChange={(e) => set("fill.unfilled", e.target.value)}>
+                        <option value="cross">cross</option>
+                        <option value="expire">expire</option>
+                      </Select>
+                    </Field>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="grid gap-4 sm:grid-cols-3">
               {(["Y", "kappa", "beta", "lam", "auction_cap", "t2_interval_cap"] as const).map((k) => (
                 <Field key={k} label={k}><Input type="number" step="any" value={cfg.cost[k]} onChange={(e) => set(`cost.${k}`, Number(e.target.value))} /></Field>

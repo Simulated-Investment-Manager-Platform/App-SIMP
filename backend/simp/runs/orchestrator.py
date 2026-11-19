@@ -264,6 +264,16 @@ def execute(run_id: str) -> str:
                 f"{coverage['unmapped_member_weight']:.4%} of index weight unmapped"
             },
         )
+        if cfg.fill.model != "always":
+            fi = md.fill
+            msg = (
+                f"fill model {cfg.fill.model}: BMLL fill behaviour for {int(fi.day_ok.sum()):,} name-days, "
+                f"30-minute buckets for {fi.sessions_with_book} sessions"
+                if fi is not None
+                else f"fill model {cfg.fill.model}: this snapshot has no BMLL fill behaviour "
+                "(puller.py --fill); priors are used and every posting is flagged NO_BMLL_FILL_DATA"
+            )
+            emit(run_id, "log", {"msg": msg})
         _set(run_id, status=RunStatus.RUNNING, stage="simulate")
         emit(run_id, "stage", {"stage": "simulate"})
 
@@ -491,6 +501,7 @@ def persist(
         "sent_ts",
         "tif",
         "status",
+        "fill_estimate",
     ]
     bulk_insert(eng, S.child_order, cols, [tuple(getattr(c_, c) for c in cols) for c_ in out.children])
     cols = [
@@ -707,8 +718,18 @@ def build_summary(
             "by_security": _by_sec(prov),
         },
         "concentration": concentration_by_date(tca_rows) if tca_rows else [],
+        "fill": _fill_summary(cfg, out, tca_rows),
     }
     return clean_json(summ)
+
+
+def _fill_summary(cfg: RunConfig, out: EngineOutput, tca_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    from simp.analytics.fill import fill_report, posting_rows
+
+    strat = {t.trader_order_id: str(t.strategy) for t in out.trader_orders}
+    brk = {t.trader_order_id: str(t.broker_id) for t in out.trader_orders}
+    rep = fill_report(posting_rows(out.children, strat, brk), tca_rows, cfg.fill.model)
+    return {**rep, "params": cfg.fill.model_dump()}
 
 
 def _by_sec(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -781,6 +802,14 @@ def sensitivity_steps(kind: str) -> list[tuple[str, dict[str, Any]]]:
         for share in (0.02, 0.10):
             steps.append((f"MOC auction share {share:.0%}", {"cost": {"moc_auction_share": share}}))
         return steps
+    if kind == "fill_model":
+        return [
+            ("every passive order fills (no fill model)", {"fill": {"model": "always"}}),
+            ("BMLL empirical fill probability (60 s)", {"fill": {"model": "bmll_empirical"}}),
+            ("queue model calibrated to BMLL", {"fill": {"model": "queue"}}),
+            ("queue model, unfilled quantity expires", {"fill": {"model": "queue", "unfilled": "expire"}}),
+            ("queue model, posted one level behind", {"fill": {"model": "queue", "level": 2}}),
+        ]
     if kind == "flow_regime":
         return [
             (

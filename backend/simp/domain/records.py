@@ -103,6 +103,8 @@ class ChildOrder:
     sent_ts: datetime
     tif: str
     status: str
+    # fill models: the posting(s) this child made and their estimated fill probabilities
+    fill_estimate: dict[str, Any] | None = None
 
 
 @dataclass

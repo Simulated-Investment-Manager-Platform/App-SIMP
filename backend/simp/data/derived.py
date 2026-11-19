@@ -201,3 +201,49 @@ def build_venue_share(raw: dict[tuple[str, str], pl.DataFrame], smap: pl.DataFra
     )
     v = v.with_columns((pl.col("v") / pl.col("v").sum().over("permno")).alias("share"))
     return v.select("permno", pl.col("ExecutionVenue").alias("venue"), "share").sort("permno", "venue")
+
+
+def _percent_to_unit(df: pl.DataFrame, cols: list[str]) -> pl.DataFrame:
+    """FillProbability may arrive as a percentage (0-100) on some releases; SIMP uses 0..1."""
+    present = [c for c in cols if c in df.columns]
+    if not present or df.height == 0:
+        return df
+    hi = df.select(pl.max_horizontal([pl.col(c).quantile(0.99) for c in present])).item()
+    if hi is not None and hi > 1.5:
+        df = df.with_columns([(pl.col(c) / 100.0).alias(c) for c in present])
+    return df
+
+
+def build_fill_daily(raw: dict[tuple[str, str], pl.DataFrame], smap: pl.DataFrame) -> pl.DataFrame | None:
+    """BMLL fill-behaviour metrics (``bmll/fill_behaviour``) on each name's primary listing ->
+    per permno x date fill-model inputs (``derived/fill_daily``); None when not pulled."""
+    from simp.data.lake.contracts import FILL_DAILY_FIELDS
+
+    fb = raw.get(("bmll", "fill_behaviour"))
+    if fb is None or fb.height == 0:
+        return None
+    keys = _primary_by_permno_date(smap, raw[("crsp", "dsf_v2")])
+    sel = [pl.col(b).cast(pl.Float64).alias(f) for f, b in FILL_DAILY_FIELDS.items() if b in fb.columns]
+    fb = fb.select(pl.col("ListingId").alias("listing_id"), pl.col("Date").alias("date"), *sel)
+    fb = _percent_to_unit(fb, [f for f in FILL_DAILY_FIELDS if f.startswith("fp_")])
+    out = keys.join(fb, on=["listing_id", "date"], how="inner")
+    return out.with_columns([pl.col(c).fill_nan(None) for c in out.columns if c in FILL_DAILY_FIELDS])
+
+
+def build_book_30m(raw: dict[tuple[str, str], pl.DataFrame], smap: pl.DataFrame) -> pl.DataFrame | None:
+    """30-minute fill-model inputs (``bmll/book_30m``) -> ``derived/book_30m`` per permno x date x bucket."""
+    from simp.data.lake.contracts import BOOK_30M_FIELDS
+
+    bk = raw.get(("bmll", "book_30m"))
+    if bk is None or bk.height == 0:
+        return None
+    keys = _primary_by_permno_date(smap, raw[("crsp", "dsf_v2")])
+    sel = [pl.col(b).cast(pl.Float64).alias(f) for f, b in BOOK_30M_FIELDS.items() if b in bk.columns]
+    bk = bk.filter(pl.col("Bucket").is_between(0, 12)).select(
+        pl.col("ListingId").alias("listing_id"),
+        pl.col("Date").alias("date"),
+        pl.col("Bucket").cast(pl.Int64).alias("bucket"),
+        *sel,
+    )
+    out = keys.join(bk, on=["listing_id", "date"], how="inner").drop("listing_id")
+    return out.with_columns([pl.col(c).fill_nan(None) for c in out.columns if c in BOOK_30M_FIELDS])

@@ -86,6 +86,22 @@ class CostModelParams(BaseModel):
     moc_auction_share: float | None = Field(None, gt=0, le=0.5)  # overrides the desk policy's 5% MOC share
 
 
+class FillModelParams(BaseModel):
+    """Probability of fill for passive child orders (simp/execution/fill_prob.py).
+
+    ``always`` keeps SIMP's original behaviour (every posting fills) and leaves runs and replay
+    hashes unchanged. The other models apply to T1 and T2 continuous trading; T0 ignores them."""
+
+    model_config = ConfigDict(extra="forbid")
+    model: Literal["always", "bmll_empirical", "queue"] = "always"
+    passive_share: float = Field(0.45, ge=0.0, le=1.0)  # share of lit slices posted passively first
+    level: int = Field(1, ge=1, le=5)  # book level of passive postings (1 = join the near touch)
+    horizon_s: float = Field(60.0, gt=0.0, le=1800.0)  # how long a posting rests before cleanup
+    unfilled: Literal["cross", "expire"] = "cross"  # what happens to the unfilled remainder
+    trade_through: bool = True  # queue model: the far quote reaching the order fills it
+    calibrate: bool = True  # queue model: fit theta to BMLL's FillProbability per day/side/level
+
+
 class TimingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     rule: TimingRule = TimingRule.EFFECTIVE_DATE
@@ -121,6 +137,7 @@ class RunConfig(BaseModel):
     flows: FlowConfig = FlowConfig()
     execution_model: ExecutionModel = ExecutionModel.T1
     cost: CostModelParams = CostModelParams()
+    fill: FillModelParams = FillModelParams()
     desk_policy: str = "default"
     benchmark: Literal["CRSP_VWRETD", "SP500_TR"] = "CRSP_VWRETD"
     exclusion_policy: Literal["exclude_securities", "keep_securities"] = "exclude_securities"
@@ -138,10 +155,16 @@ class RunConfig(BaseModel):
             raise ValueError("initial_aum must be positive")
         if self.strategy == "synthetic_generator" and self.execution_model == ExecutionModel.T0:
             raise ValueError("the Phase 1 generator prices around VWAP; use T1 or T2, not T0")
+        if self.fill.model != "always" and self.execution_model == ExecutionModel.T0:
+            raise ValueError(
+                "fill models apply to T1 and T2 continuous trading; T0 fills everything at the close"
+            )
         return self
 
     def canonical_json(self) -> str:
         data: dict[str, Any] = self.model_dump(mode="json", exclude={"study_id", "study_step", "label"})
+        if self.fill == FillModelParams():  # configs from before fill models keep their hash
+            data.pop("fill")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     def config_hash(self) -> str:

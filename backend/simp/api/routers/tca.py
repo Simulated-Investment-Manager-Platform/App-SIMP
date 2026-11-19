@@ -177,6 +177,21 @@ def concentration(run_id: str, _: User = Depends(current_user)) -> list[dict[str
     return list(((r or {}).get("summary") or {}).get("concentration") or [])
 
 
+@router.get("/runs/{run_id}/tca/fill")
+def fill_probability(run_id: str, _: User = Depends(current_user)) -> dict[str, Any]:
+    """Probability-of-fill TCA: passive postings, fill rate realised vs predicted (calibration
+    table), breakdowns by venue / strategy / broker / level / time of day / size, and the cost of
+    non-fills. From the run summary; runs from before fill models report ``available: false``."""
+    r = one("select summary, config, data_label from run where run_id=:r", r=run_id)
+    if r is None:
+        raise HTTPException(404, f"run {run_id} not found")
+    f = (r.get("summary") or {}).get("fill")
+    if f is None:
+        model = ((r.get("config") or {}).get("fill") or {}).get("model", "always")
+        f = {"available": False, "model": model, "reason": "this run has no fill-model results"}
+    return clean_json({**f, "data_label": r.get("data_label")})
+
+
 @router.get("/runs/{run_id}/netting")
 def netting(run_id: str, _: User = Depends(current_user)) -> dict[str, Any]:
     r = one("select summary from run where run_id=:r", r=run_id)
