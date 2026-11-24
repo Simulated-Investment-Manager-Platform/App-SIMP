@@ -8,6 +8,7 @@ import * as React from "react";
 import { toast } from "sonner";
 
 import { MultiStepLoader, type StepState } from "@/components/aceternity";
+import { BooksPanel } from "@/components/BooksPanel";
 import { Badge, Button, Card, CardHeader, DataLabel, ErrorBox, KV, Skeleton, Stat, Status } from "@/components/ui";
 import { sendJson } from "@/lib/api/client";
 import { useRun } from "@/lib/hooks";
@@ -123,6 +124,7 @@ export default function RunDetail() {
               <Stat label="Notional traded" value={<span className="num">{usd(s.tca?.exec?.notional)}</span>} sub={`${num(s.counts?.fills)} fills`} />
             </div>
           )}
+          {done && s.books?.books?.length > 0 && <BooksPanel books={s.books} />}
           <Card>
             <CardHeader title="Run record" />
             <div className="grid gap-6 p-4 md:grid-cols-2">

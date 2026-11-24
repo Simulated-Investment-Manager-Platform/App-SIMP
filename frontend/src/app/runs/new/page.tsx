@@ -77,22 +77,30 @@ export default function NewRun() {
                 onChange={(e) => {
                   const f = (funds.data ?? []).find((x: any) => x.fund_id === e.target.value);
                   set("fund_id", e.target.value);
-                  set("strategy", f?.strategy_type === "SYNTHETIC" ? "synthetic_generator" : "index_replication");
+                  const strat =
+                    f?.strategy_type === "SYNTHETIC" ? "synthetic_generator" : f?.strategy_type === "ACTIVE" ? (e.target.value === "MULTI_PM" ? "multi_book" : "active_book") : "index_replication";
+                  set("strategy", strat);
+                  if (strat === "active_book") set("books", structuredClone(presets.data.presets.active_momentum.books));
+                  else if (strat === "multi_book") set("books", structuredClone(presets.data.presets.multi_pm_platform.books));
+                  else set("books", []);
                 }}
               >
                 {(funds.data ?? []).map((f: any) => <option key={f.fund_id} value={f.fund_id}>{f.name}</option>)}
               </Select>
             </Field>
             <Field label="Run name"><Input value={cfg.name} onChange={(e) => set("name", e.target.value)} /></Field>
-            <Field label="Strategy" hint="index_replication or the Phase 1 random order generator">
+            <Field label="Strategy" hint="index fund, Phase 1 order generator, one PM book, or several PM books on one desk">
               <Select className="h-9 w-full" value={cfg.strategy} onChange={(e) => set("strategy", e.target.value)}>
                 <option value="index_replication">index_replication</option>
                 <option value="synthetic_generator">synthetic_generator</option>
+                <option value="active_book">active_book</option>
+                <option value="multi_book">multi_book</option>
               </Select>
             </Field>
             <Field label="Seed" hint="PCG64 per (seed, component, date)"><Input type="number" value={cfg.seed} onChange={(e) => set("seed", Number(e.target.value))} /></Field>
             <Field label="Initial AUM ($)"><Input type="number" value={cfg.initial_aum} onChange={(e) => set("initial_aum", Number(e.target.value))} /></Field>
             <Field label="Management fee (bps / yr)"><Input type="number" step="0.5" value={cfg.fee_bps} onChange={(e) => set("fee_bps", Number(e.target.value))} /></Field>
+            {(cfg.strategy === "active_book" || cfg.strategy === "multi_book") && <BooksEditor books={cfg.books ?? []} onChange={(b) => set("books", b)} />}
           </div>
         )}
         {step === 1 && (
@@ -183,11 +191,12 @@ export default function NewRun() {
                   <div className="text-sm font-semibold">Probability of fill</div>
                   <div className="text-xs text-ink-2">How passive child orders fill in continuous trading (T1/T2). &ldquo;Always&rdquo; keeps the original behaviour, where every passive order fills.</div>
                 </div>
-                <div className="grid gap-2 sm:grid-cols-3">
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                   {[
                     ["always", "Always fill", "Every passive posting fills at once (no fill uncertainty)"],
                     ["bmll_empirical", "BMLL empirical", "BMLL's daily 60 s FillProbability by side and level"],
                     ["queue", "Queue model", "Queue depletion calibrated to BMLL; adds size, horizon and time of day"],
+                    ["surface", "Lab-trained surface", "Phase 3 model trained on BMLL L3 in the Data Lab (latest registered surface)"],
                   ].map(([m, l, d]) => (
                     <button key={m} onClick={() => set("fill.model", m)} className={cn("rounded-lg border p-3 text-left", cfg.fill.model === m ? "border-accent bg-accent/10" : "border-line hover:border-ink-3")}>
                       <div className="text-sm font-semibold">{l}</div>
@@ -261,6 +270,38 @@ export default function NewRun() {
           </MovingBorderButton>
         )}
       </div>
+    </div>
+  );
+}
+
+/** PM books as JSON (BookConfig in backend/simp/config/run_config.py); applied when it parses. */
+function BooksEditor({ books, onChange }: { books: any[]; onChange: (b: any[]) => void }) {
+  const [text, setText] = React.useState(() => JSON.stringify(books, null, 2));
+  const [err, setErr] = React.useState<string | null>(null);
+  React.useEffect(() => setText(JSON.stringify(books, null, 2)), [books]);
+  return (
+    <div className="sm:col-span-2">
+      <Field
+        label="PM books"
+        hint="source: index | file | signal (reversal, momentum, low_vol) · construction: tilt | top | long_short · gross_long / gross_short · instruction, urgency, alpha_half_life_days · aum_share (multi_book, sums to 1)"
+      >
+        <textarea
+          className="h-56 w-full rounded-md border border-line bg-raised p-2 font-mono text-[11px] text-ink"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onBlur={() => {
+            try {
+              const v = JSON.parse(text);
+              if (!Array.isArray(v)) throw new Error("books must be a JSON list");
+              setErr(null);
+              onChange(v);
+            } catch (e: any) {
+              setErr(e.message);
+            }
+          }}
+        />
+      </Field>
+      {err && <div className="mt-1 text-xs text-critical">{err}</div>}
     </div>
   );
 }

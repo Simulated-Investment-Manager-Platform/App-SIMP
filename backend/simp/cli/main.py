@@ -172,6 +172,93 @@ def export_t2_needs(run: str, out: Path = typer.Option(Path("t2_needs.csv"))) ->
     )
 
 
+@data_app.command("register-fill-surface")
+def register_fill_surface(path: Path) -> None:
+    """Register a Lab-trained fill-probability surface (notebook 03's simp_fill_model.zip, or the Parquet)."""
+    from simp.data.fill_surface import register
+    from simp.data.lake.store import Lake
+
+    lake = Lake()
+    sha = register(path, lake.root)
+    typer.echo(
+        f"fill surface {sha[:12]} registered ({sha}); runs with fill.model = surface use the latest one"
+    )
+
+
+@data_app.command("register-fill-validation")
+def register_fill_validation(path: Path) -> None:
+    """Register notebook 04's simulator validation (simp_fill_validation.zip); the TCA fill panel shows it."""
+    from simp.data.fill_surface import register_validation
+    from simp.data.lake.store import Lake
+
+    sha = register_validation(path, Lake().root)
+    typer.echo(f"fill validation {sha[:12]} registered")
+
+
+@data_app.command("fill-surfaces")
+def fill_surfaces() -> None:
+    """List the registered fill-probability surfaces (latest last)."""
+    from simp.data.fill_surface import registered
+    from simp.data.lake.store import Lake
+
+    for m in registered(Lake().root):
+        card = m.get("model_card") or {}
+        typer.echo(
+            f"{m['sha256'][:12]}  {m['registered_at'][:19]}  {m['rows']:>8} rows  inputs={','.join(m['inputs'])}"
+            f"  {card.get('name', '')}"
+        )
+
+
+@data_app.command("tca-dataset")
+def tca_dataset(
+    targets: Path = typer.Option(
+        None, help="simp_tca_target.zip from research/tca_model notebook 01 (omit: features only)"
+    ),
+    out: Path = typer.Option(Path("tca_dataset.parquet")),
+    snapshot: str = typer.Option(None, help="lake snapshot (default: the latest)"),
+) -> None:
+    """Join the start-to-close features with the Lab's slippage target into one regression table
+    (docs/tca-regression.md). Without --targets, writes the features for every name, day and start bucket."""
+    import polars as pl
+
+    from simp.data import stc_features as sf
+    from simp.data.lake.store import Lake
+    from simp.runs.orchestrator import latest_snapshot
+
+    lake = Lake()
+    snap = snapshot or latest_snapshot()
+    try:
+        feats = sf.features(lake, snap)
+    except LookupError as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(1) from e
+    if targets is None:
+        df = feats
+    else:
+        df = sf.dataset(sf.read_targets(targets), feats)
+    df.write_parquet(out)
+    typer.echo(f"wrote {out}: {df.height:,} rows, {len(df.columns)} columns (snapshot {snap[:12]})")
+    if targets is not None:
+        ok = df.filter(pl.col("has_stc_history"))
+        typer.echo(
+            f"  {ok.height:,} rows with start-to-close history; {df.height - ok.height:,} without "
+            f"(day not in the 30-minute data, or fewer than {sf.MIN_DAYS} sessions before it)"
+        )
+        if ok.height:
+            s = ok.select(
+                pl.col("is_bps").mean().alias("mean"),
+                pl.col("is_bps").std().alias("std"),
+                pl.col("pct_adv30").median().alias("pct_adv30_median"),
+            ).row(0, named=True)
+            typer.echo(
+                f"  is_bps mean {s['mean']:.2f}, sd {s['std']:.2f}; median quantity/ADV30 {s['pct_adv30_median']:.4f}"
+            )
+    else:
+        n = feats.filter(pl.col("hist_stc_vol_bps").is_not_null())
+        if n.height:
+            typer.echo(f"  start-to-close history from {n['date'].min()} to {n['date'].max()}")
+
+
 @data_app.command("export-isins")
 def export_isins(out: Path = typer.Option(Path("isins.csv"))) -> None:
     """Write the ISINs (US + CUSIP9 + check digit) of every CRSP security in the last CRSP pull,
@@ -233,6 +320,42 @@ def register_vendor_tr(csv: Path, source: str = "SP500_TR") -> None:
         data_label="VENDOR",
     )
     typer.echo(f"sp500_tr: {m.row_count} rows, manifest {m.content_hash()[:12]}")
+
+
+@data_app.command("pull-13f")
+def data_pull_13f(
+    cik: int = typer.Option(..., help="the manager's SEC CIK (e.g. 1067983)"),
+    name: str = typer.Option(..., help="short name for the output file, e.g. berkshire"),
+    start: str = typer.Option(None, help="first filing date to keep (YYYY-MM-DD)"),
+    end: str = typer.Option(None, help="last filing date to keep (YYYY-MM-DD)"),
+    out: str = typer.Option(None, help="output CSV (default: <lake>/books/<name>_13f.csv)"),
+    from_dir: str = typer.Option(None, help="read filings.json + <accession>.xml saved earlier, no network"),
+    snapshot: str = typer.Option(None, help="lake snapshot whose CRSP CUSIPs map holdings (default: latest)"),
+) -> None:
+    """13F holdings from SEC EDGAR -> a model-portfolio file for a `file` PM book.
+
+    Needs SIMP_SEC_USER_AGENT ("Your Name your-contact") unless --from-dir is given."""
+    from datetime import date
+
+    from simp.data.thirteenf import CusipMap, import_13f, write_book_file
+    from simp.settings import get_settings
+
+    res = import_13f(
+        cik,
+        CusipMap.from_lake(snapshot),
+        start=date.fromisoformat(start) if start else None,
+        end=date.fromisoformat(end) if end else None,
+        from_dir=Path(from_dir) if from_dir else None,
+    )
+    path = Path(out) if out else Path(get_settings().lake_root) / "books" / f"{name}_13f.csv"
+    write_book_file(res, path)
+    for f in res.filings:
+        typer.echo(
+            f"{f['filing_date']} (period {f['report_period']}): {f['mapped']}/{f['holdings']} holdings mapped, "
+            f"{f['mapped_value_share']:.1%} of value"
+        )
+    typer.echo(f"skipped: {res.skipped}")
+    typer.echo(f"wrote {len(res.rows)} rows to {path}; use it as a book: source: file, file: {path.name}")
 
 
 @data_app.command("manifests")
@@ -484,7 +607,13 @@ def lab_fill_sample_plan(
         traded,
     )
     plan.write_csv(out)
-    by = plan.group_by("stratum").agg(plan_n=plan["permno"].n_unique()) if plan.height else plan
+    import polars as pl
+
+    by = (
+        plan.group_by("stratum").agg(pl.col("permno").n_unique().alias("plan_n")).sort("stratum")
+        if plan.height
+        else plan
+    )
     typer.echo(
         f"wrote {out}: {plan.height} ticker-days, {plan['permno'].n_unique() if plan.height else 0} names, "
         f"{plan['date'].n_unique() if plan.height else 0} sessions ({md.data_label} snapshot {snap[:12]})"
@@ -492,6 +621,46 @@ def lab_fill_sample_plan(
     for r in by.iter_rows(named=True):
         typer.echo(f"  {r['stratum']}: {r['plan_n']} names")
     typer.echo("next: connectors/bmll_puller -> uv run python l3_tools.py estimate --plan <this file>")
+
+
+@lab_app.command("tca-plan")
+def lab_tca_plan(
+    names: int = typer.Option(100, help="names, split evenly over 4 tick-size x ADV strata"),
+    days: int = typer.Option(
+        8, help="sessions per name: rebalance days, high-volatility days, then ordinary ones"
+    ),
+    start: str = typer.Option(
+        "2025-03-03", help="BMLL's 30-minute history starts 2025-01-01; features need ~30 sessions"
+    ),
+    end: str = typer.Option("2026-07-31"),
+    out: Path = typer.Option(Path("tca_l3_plan.csv")),
+) -> None:
+    """Write the (ticker, mic, date, permno, adv30) plan for the Lab target notebook
+    (research/tca_model/01_tca_target_from_l3.ipynb; docs/tca-regression.md)."""
+    from datetime import date
+
+    from simp.data.lake.store import Lake
+    from simp.data.market import load_market
+    from simp.data.stc_features import lab_plan
+    from simp.runs.orchestrator import latest_snapshot
+
+    lake = Lake()
+    snap = latest_snapshot()
+    md = load_market(snap, str(lake.root))
+    plan = lab_plan(
+        md,
+        lake.read(snap, "derived", "security_map"),
+        date.fromisoformat(start),
+        date.fromisoformat(end),
+        names,
+        days,
+    )
+    plan.write_csv(out)
+    typer.echo(
+        f"wrote {out}: {plan.height} ticker-days, {plan['permno'].n_unique() if plan.height else 0} names, "
+        f"{plan['date'].n_unique() if plan.height else 0} sessions ({md.data_label} snapshot {snap[:12]})"
+    )
+    typer.echo("next: upload it with research/tca_model/01_tca_target_from_l3.ipynb to the BMLL Data Lab")
 
 
 # ------------------------------------------------------------------ services

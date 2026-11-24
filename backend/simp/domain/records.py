@@ -56,6 +56,8 @@ class PmOrder:
     filled_qty: float = 0.0
     released_qty: float = 0.0
     flags: list[str] = field(default_factory=list)
+    book_id: str | None = None  # the PM book that decided it (simp/strategies/books)
+    alpha_half_life_days: float | None = None  # how fast the PM expects the idea to decay
 
 
 @dataclass

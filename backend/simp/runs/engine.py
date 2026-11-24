@@ -44,11 +44,19 @@ from simp.domain.records import (
     TargetWeight,
     TraderOrder,
 )
-from simp.errors import CashShortfallError, CorporateActionError, MissingPriceError, OrderInvariantError
+from simp.errors import (
+    CashShortfallError,
+    CorporateActionError,
+    MissingPriceError,
+    NavIdentityError,
+    OrderInvariantError,
+)
 from simp.execution.intraday import IntradayService, minutes_from_open
 from simp.execution.models import Executor
 from simp.execution.risk_bid import RISK_BID_KEYS, BidName, RiskBidParams, quote_program
 from simp.rng import component_rng
+from simp.strategies.books.active_book import ActiveBook
+from simp.strategies.books.multi_book import MultiBook, Sleeve
 from simp.strategies.index_replication import IndexReplication
 from simp.strategies.synthetic_generator import SyntheticGenerator
 
@@ -73,6 +81,11 @@ class EngineOutput:
     ca_events: list[dict[str, Any]]
     excluded_weight: dict[date, float]
     flags: dict[str, int] = field(default_factory=dict)
+    # per PM book (one "FUND" book for index and generator runs): daily rows, sparse holdings
+    # (session, security indices, shares) for attribution, and book metadata
+    books: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    book_positions: dict[str, list[tuple[int, np.ndarray, np.ndarray]]] = field(default_factory=dict)
+    book_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class Engine:
@@ -86,8 +99,13 @@ class Engine:
         ca_reviews: dict[tuple[int, str, str], str] | None = None,
         policy: DeskPolicy | None = None,
         bar_cache: BarCache | None = None,
+        paper: bool = False,
     ) -> None:
+        """``paper``: the costless paper portfolio. Every PM order fills in full at its decision
+        price on its execution date, with no desk, fees or commission; the same strategy, flows
+        and corporate actions run, so the PM sizes its trades from the paper holdings."""
         self.cfg, self.md, self.run_id = cfg, md, run_id
+        self.paper = paper
         self.bar_cache = bar_cache  # T2 on live data: fetch missing Trades Plus bars per session
         cal = md.cal
         check_release(cfg.window, md.sessions[0], md.sessions[-1])
@@ -105,8 +123,34 @@ class Engine:
         self.executor = Executor(
             md, self.intra, cfg.execution_model, cfg.cost, self.ids, run_id, cfg.seed, fill=cfg.fill
         )
-        self.fund_type = FundType.SYNTHETIC if cfg.strategy == "synthetic_generator" else FundType.INDEX
-        self.strategy = SyntheticGenerator() if self.fund_type == FundType.SYNTHETIC else IndexReplication()
+        self.fund_type = {
+            "synthetic_generator": FundType.SYNTHETIC,
+            "active_book": FundType.ACTIVE,
+            "multi_book": FundType.ACTIVE,
+        }.get(cfg.strategy, FundType.INDEX)
+        self.sleeves: dict[str, Sleeve] | None = None
+        if cfg.strategy == "multi_book":
+            self.sleeves = {
+                b.book_id: Sleeve(
+                    b.book_id,
+                    np.zeros(md.N),
+                    cfg.initial_aum * b.aum_share,
+                    cfg.initial_aum * b.aum_share,
+                    b.borrow_bps,
+                )
+                for b in cfg.books
+            }
+        self.strategy: Any
+        if cfg.strategy == "synthetic_generator":
+            self.strategy = SyntheticGenerator()
+        elif cfg.strategy == "active_book":
+            self.strategy = ActiveBook(cfg.books[0])
+        elif cfg.strategy == "multi_book":
+            self.strategy = MultiBook(cfg.books)
+        else:
+            self.strategy = IndexReplication()
+        self.book_ids = [b.book_id for b in cfg.books] or ["FUND"]
+        self.borrow_bps = cfg.books[0].borrow_bps if cfg.strategy == "active_book" else 0.0
         self.flowproc = FlowProcess(cfg.flows, cfg.seed)
         self.progress = progress
         self.ca_reviews = ca_reviews or {}
@@ -128,6 +172,10 @@ class Engine:
         self.ca_events: list[dict[str, Any]] = []
         self.excluded_weight: dict[date, float] = {}
         self.flags: dict[str, int] = defaultdict(int)
+        self.book_rows: dict[str, list[dict[str, Any]]] = {b: [] for b in self.book_ids}
+        self.book_pos: dict[str, list[tuple[int, np.ndarray, np.ndarray]]] = {b: [] for b in self.book_ids}
+        self._turnover = 0.0
+        self._borrow = 0.0
         self.strategy.bind(self)
         self.event_days: set[int] = getattr(self.strategy, "event_days", set())
 
@@ -190,6 +238,8 @@ class Engine:
                     for o in orders:
                         if o.permno == a.permno:
                             o.quantity_adjustment_factor *= a.factor
+                if self.sleeves is not None:
+                    self._split_sleeves(i, j, a.factor)
                 if held != 0:
                     new = held * a.factor
                     ref = f"FS:{a.permno}:{a.ex}"
@@ -238,6 +288,7 @@ class Engine:
                 if booked and pay is not None:
                     self.ledger.dividend_accrual(ts, pay, j, a.permno, amt, f"CD:{a.permno}:{a.ex}")
                     self._income += amt
+                    self._sleeve_income(j, a.amount)
                 self.ca_events.append(
                     dict(
                         date=day,
@@ -250,6 +301,8 @@ class Engine:
                         provisional=a.provisional,
                     )
                 )
+            elif a.kind == "CD" and self.sleeves is not None and (a.pay or self.cfg.provisional_dividends):
+                self._sleeve_income(j, a.amount)  # books long and short the name: nets to zero
             elif a.kind in ("SO", "RI") and held != 0:
                 status = self.ca_reviews.get((a.permno, a.ex.isoformat(), a.kind), "PENDING")
                 if self.cfg.exclusion_policy == "keep_securities" and status == "APPROVED":
@@ -263,6 +316,7 @@ class Engine:
                         f"{a.kind}:{a.permno}:{a.ex}",
                     )
                     self._income += amt
+                    self._sleeve_income(j, a.amount)
                     self.ca_events.append(
                         dict(
                             date=day,
@@ -291,6 +345,38 @@ class Engine:
                     f"merger/delisting of held permno {a.permno}: no merger payoff is invented", session=day
                 )
         self.ledger.settle(ny_ts(day, time(9, 0)), day)
+
+    # ------------------------------------------------------------------ book sub-ledgers
+    def _sleeve_income(self, j: int, per_share: float) -> None:
+        for sl in (self.sleeves or {}).values():
+            if sl.pos[j]:
+                sl.cash += sl.pos[j] * per_share
+
+    def _split_sleeves(self, i: int, j: int, factor: float) -> None:
+        """Rescale each book's shares; the fund keeps whole shares of the net position, so the books
+        keep whole shares that add up to it and the fractions are paid as cash in lieu."""
+        assert self.sleeves is not None  # noqa: S101
+        books = [sl for sl in self.sleeves.values() if sl.pos[j]]
+        if not books:
+            return
+        held = sum(sl.pos[j] for sl in books)
+        new = held * factor
+        whole = (
+            float(round(new))
+            if abs(new - round(new)) <= 1e-9
+            else float(math.floor(new) if new > 0 else math.ceil(new))
+        )
+        news = [sl.pos[j] * factor for sl in books]
+        wholes = [float(round(x)) if abs(x - round(x)) <= 1e-9 else float(math.trunc(x)) for x in news]
+        r = int(round(whole - sum(wholes)))
+        frac = [x - w for x, w in zip(news, wholes, strict=True)]
+        for k in sorted(range(len(books)), key=lambda k: -frac[k] * (1 if r > 0 else -1))[: abs(r)]:
+            wholes[k] += 1 if r > 0 else -1
+        px = float(self.md.prc[i - 1, j]) / factor
+        for sl, x, w in zip(books, news, wholes, strict=True):
+            sl.pos[j] = w
+            if x != w and math.isfinite(px):
+                sl.cash += (x - w) * px
 
     def _net(self, i: int, orders: list[PmOrder], remaining: dict[str, float]) -> list[TraderOrder]:
         """Net opposite-side PM orders on the same security (flows vs rebalance) by crossing
@@ -466,7 +552,16 @@ class Engine:
                 else None
             )
             ctx = OrderContext(
-                o.reason, o.instruction, q, q * pxp, float(np.nan_to_num(md.adv20[i, j])), eav, bkey
+                o.reason,
+                o.instruction,
+                q,
+                q * pxp,
+                float(np.nan_to_num(md.adv20[i, j])),
+                eav,
+                bkey,
+                o.urgency,
+                o.alpha_half_life_days,
+                o.book_id,
             )
             rule, legs = plan_order(self.policy, ctx, rng)
             legs = apply_spill_cap(self.policy, legs, eav)
@@ -565,10 +660,155 @@ class Engine:
             self.pos[j] += q
             pnl += q * (float(md.prc[i, j]) - f.price) - costs
             costs_total += costs
+            self._turnover += abs(q * f.price)
             pm = pm_by_id[f.pm_order_id]
             pm.filled_qty += f.quantity / pm.quantity_adjustment_factor
+            if self.sleeves is not None:
+                sl = self.sleeves[str(pm.book_id)]
+                sl.pos[j] += q
+                sl.cash -= q * f.price + costs
+                sl.costs_today += costs
+                sl.turnover_today += abs(q * f.price)
         self._trade_costs = costs_total
         return pnl
+
+    def _paper_fills(self, i: int, orders: list[PmOrder]) -> list[Fill]:
+        """Paper portfolio: each PM order fills in full at its decision price (in today's share
+        units), with no costs. Names without a price today do not trade, as with a real desk."""
+        md = self.md
+        day = md.sessions[i]
+        ts = close_ts(day) - timedelta(minutes=1)
+        out = []
+        for o in orders:
+            o.status = "RELEASED"
+            j = md.j(o.permno)
+            q = o.quantity * o.quantity_adjustment_factor
+            if q <= 0 or not math.isfinite(float(md.prc[i, j])):
+                continue
+            fid = self.ids.new(ts)
+            out.append(
+                Fill(
+                    fid,
+                    "PAPER",
+                    "PAPER",
+                    o.pm_order_id,
+                    self.run_id,
+                    "INTERNAL",
+                    "INTERNAL",
+                    ts,
+                    o.decision_price / o.quantity_adjustment_factor,
+                    q,
+                    "CROSS",
+                    "CLOSING_AUCTION",
+                    0.0,
+                    0.0,
+                    "PAPER",
+                    {},
+                    o.permno,
+                    o.side,
+                )
+            )
+        return out
+
+    def _borrow_cost(self, c: np.ndarray) -> float:
+        """Daily stock-borrow fee on the fund's net short positions. With several books, each book
+        pays on its own shorts, scaled down where another book's long nets the fund position."""
+        short = np.where(self.pos < 0, -self.pos * c, 0.0)
+        if not short.any():
+            for sl in (self.sleeves or {}).values():
+                sl.borrow_today = 0.0
+            return 0.0
+        if self.sleeves is None:
+            return float(short.sum() * self.borrow_bps / 1e4 / 252)
+        tot = np.zeros(self.md.N)
+        for sl in self.sleeves.values():
+            tot += np.where(sl.pos < 0, -sl.pos * c, 0.0)
+        f = np.where(tot > 0, short / np.where(tot > 0, tot, 1.0), 0.0)
+        out = 0.0
+        for sl in self.sleeves.values():
+            sl.borrow_today = float(
+                (np.where(sl.pos < 0, -sl.pos * c, 0.0) * f).sum() * sl.borrow_bps / 1e4 / 252
+            )
+            out += sl.borrow_today
+        return out
+
+    def _check_sleeves(self, day: date, c: np.ndarray, nav: float) -> None:
+        """The books add up to the fund: shares exactly, NAV to a cent per $100m."""
+        assert self.sleeves is not None  # noqa: S101
+        tot = np.zeros(self.md.N)
+        val = 0.0
+        for sl in self.sleeves.values():
+            sl.cash += sl.flow_today
+            sl.nav = sl.value(c)
+            tot += sl.pos
+            val += sl.nav
+        if not np.array_equal(tot, self.pos):
+            bad = int(np.argmax(tot != self.pos))
+            raise NavIdentityError(
+                f"book positions do not add up to the fund at security index {bad}: "
+                f"books {tot[bad]} fund {self.pos[bad]}",
+                session=day,
+            )
+        if abs(val - nav) > 0.01 + 1e-10 * abs(nav):
+            raise NavIdentityError(f"book NAVs add to {val:,.4f}, fund NAV is {nav:,.4f}", session=day)
+
+    def _book_meta(self) -> dict[str, dict[str, Any]]:
+        books = self.strategy.books if isinstance(self.strategy, MultiBook) else [self.strategy]
+        out: dict[str, dict[str, Any]] = {}
+        for b in books:
+            if isinstance(b, ActiveBook):
+                out[b.book.book_id] = {
+                    "config": b.book.model_dump(mode="json"),
+                    "flags": dict(b.book_flags),
+                    "builds": b.build_info[-60:],
+                }
+        return out
+
+    def _book_day(self, i: int, c: np.ndarray, nav: float, flow: float, fee: float, ret: float) -> None:
+        """One row per book per session (the fund itself for single-book runs) plus holdings."""
+        md = self.md
+        day = md.sessions[i]
+        if self.sleeves is None:
+            b = self.book_ids[0]
+            mv = self.pos * c
+            self.book_rows[b].append(
+                dict(
+                    date=day,
+                    nav=nav,
+                    flow=flow,
+                    ret=ret,
+                    cash=self.ledger.cash + self.ledger.recv + self.ledger.pay,
+                    long_value=float(mv[mv > 0].sum()),
+                    short_value=float(-mv[mv < 0].sum()),
+                    fees=fee,
+                    borrow=self._borrow,
+                    trading_cost=self._trade_costs,
+                    turnover=self._turnover,
+                )
+            )
+            idx = np.flatnonzero(self.pos)
+            self.book_pos[b].append((i, idx, self.pos[idx].copy()))
+            return
+        for b, sl in self.sleeves.items():
+            mv = sl.pos * c
+            idx = np.flatnonzero(sl.pos)
+            prev = sl.extra.get("nav_prev", sl.nav)
+            self.book_rows[b].append(
+                dict(
+                    date=day,
+                    nav=sl.nav,
+                    flow=sl.flow_today,
+                    ret=(sl.nav - sl.flow_today) / prev - 1 if i > self.i0 and prev else 0.0,
+                    cash=sl.cash,
+                    long_value=float(mv[mv > 0].sum()),
+                    short_value=float(-mv[mv < 0].sum()),
+                    fees=sl.fees_today,
+                    borrow=sl.borrow_today,
+                    trading_cost=sl.costs_today,
+                    turnover=sl.turnover_today,
+                )
+            )
+            self.book_pos[b].append((i, idx, sl.pos[idx].copy()))
 
     def _settle_delisted(self, i: int) -> float:
         """Close held positions in securities CRSP has delisted and stopped pricing (e.g. SVB and
@@ -591,6 +831,9 @@ class Engine:
             qty = float(self.pos[j])
             self.ledger.delisting(close_ts(day), int(j), permno, qty, px, f"DL:{permno}:{dl[0]}")
             self.pos[j] = 0.0
+            for sl in (self.sleeves or {}).values():
+                sl.cash += sl.pos[j] * px
+                sl.pos[j] = 0.0
             proceeds += qty * px
             self.flags["DELISTING_SETTLED"] += 1
             self.ca_events.append(
@@ -605,6 +848,20 @@ class Engine:
                     provisional=dl[1] is None,
                 )
             )
+        if self.sleeves is not None:  # books long and short a delisted name the fund nets to zero
+            held = np.zeros(md.N, dtype=bool)
+            for sl in self.sleeves.values():
+                held |= sl.pos != 0
+            for j in np.flatnonzero(held & (self.pos == 0) & ~np.isfinite(md.prc[i])):
+                dl = md.delisted.get(int(md.permnos[j]))
+                hist = md.prc[: i + 1, j]
+                last = np.where(np.isfinite(hist) & (hist > 0))[0]
+                if dl is None or dl[0] > day or not len(last):
+                    continue
+                px = float(hist[last[-1]]) * (1.0 + (dl[1] or 0.0))
+                for sl in self.sleeves.values():
+                    sl.cash += sl.pos[j] * px
+                    sl.pos[j] = 0.0
         return proceeds
 
     # ------------------------------------------------------------------ main loop
@@ -658,9 +915,15 @@ class Engine:
                 pos_open = self.pos.copy()
             # 2. morning decisions (flows drawn from yesterday's AUM)
             self.today_flow = 0.0
+            self._turnover = 0.0
+            self._borrow = 0.0
             is_jump = False
             if i > self.i0 and self.fund_type != FundType.SYNTHETIC:
                 self.today_flow, is_jump = self.flowproc.draw(day, nav_prev)
+            for sl in (self.sleeves or {}).values():
+                sl.extra["nav_prev"] = sl.nav
+                sl.flow_today = self.today_flow * sl.nav / nav_prev if nav_prev else 0.0
+                sl.fees_today = sl.borrow_today = sl.costs_today = sl.turnover_today = 0.0
             if i > self.i0:
                 md.set_horizon(i - 1)
                 self._schedule(self.strategy.morning(i))
@@ -668,14 +931,18 @@ class Engine:
             # 3. desk
             todays = self.pending_pm.pop(i, [])
             pm_by_id = {o.pm_order_id: o for o in todays}
-            traders = self._desk(i, todays) if todays else []
-            # 4-5. execution
-            if self.bar_cache is not None and traders:
-                self._ensure_bars(i, traders)
-            res = self.executor.execute(i, traders)
-            self.children += res.children
-            self.fills += res.fills
-            trade_pnl = self._post_fills(i, res.fills, pm_by_id)
+            if self.paper:
+                day_fills = self._paper_fills(i, todays)
+            else:
+                traders = self._desk(i, todays) if todays else []
+                # 4-5. execution
+                if self.bar_cache is not None and traders:
+                    self._ensure_bars(i, traders)
+                res = self.executor.execute(i, traders)
+                self.children += res.children
+                day_fills = res.fills
+            self.fills += day_fills
+            trade_pnl = self._post_fills(i, day_fills, pm_by_id)
             for o in todays:
                 o.status = (
                     "DONE"
@@ -695,7 +962,13 @@ class Engine:
             fee = nav_pre_fee * cfg.fee_bps / 1e4 / 252 if i > self.i0 else 0.0
             if fee:
                 self.ledger.fee(close_ts(day), fee, f"FEE:{day}")
-            nav_pre_flow = nav_pre_fee - fee
+            self._borrow = self._borrow_cost(c) if i > self.i0 else 0.0
+            if self._borrow:
+                self.ledger.fee(close_ts(day), self._borrow, f"BORROW:{day}")
+            for sl in (self.sleeves or {}).values():
+                sl.fees_today = sl.value(c) * cfg.fee_bps / 1e4 / 252 if i > self.i0 else 0.0
+                sl.cash -= sl.fees_today + (sl.borrow_today if i > self.i0 else 0.0)
+            nav_pre_flow = nav_pre_fee - fee - self._borrow
             unit_nav_pre = nav_pre_flow / self.units
             gross_ret = (nav_pre_fee / self.units) / self.unit_nav - 1 if i > self.i0 else 0.0
             flow = self.today_flow
@@ -717,8 +990,10 @@ class Engine:
                 self.units += units
             nav = nav_pre_flow + flow
             self.ledger.check_identity(day, c, nav, self.units, unit_nav_pre, self.pos)
+            if self.sleeves is not None:
+                self._check_sleeves(day, c, nav)
             liquid = self.ledger.cash + self.ledger.recv + self.ledger.pay
-            if self.fund_type != FundType.SYNTHETIC and liquid < -1e-4 * nav:
+            if not self.paper and self.fund_type != FundType.SYNTHETIC and liquid < -1e-4 * nav:
                 raise CashShortfallError(
                     f"net liquid cash {liquid:,.2f} is negative (the fund would be borrowing)", session=day
                 )
@@ -745,10 +1020,11 @@ class Engine:
                     if i > self.i0
                     else 0.0,
                     (nav - equity) / nav if nav else 0.0,
-                    fee,
+                    fee + self._borrow,
                     self._trade_costs,
                 )
             )
+            self._book_day(i, c, nav, flow, fee, fund_ret)
             for j in np.where(self.pos != 0)[0]:
                 self.positions.append(
                     (
@@ -804,4 +1080,7 @@ class Engine:
             self.ca_events,
             self.excluded_weight,
             dict(self.flags),
+            self.book_rows,
+            self.book_pos,
+            self._book_meta(),
         )

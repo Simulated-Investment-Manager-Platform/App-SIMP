@@ -41,6 +41,30 @@ FUNDS = [
         fee_bps=0.0,
         description="Random multi-MIC order chains priced around BMLL VWAP with a known-answer key.",
     ),
+    dict(
+        fund_id="ACTIVE_BOOK",
+        name="Active PM book",
+        strategy_type="ACTIVE",
+        base_ccy="USD",
+        benchmark_id="CRSP_VWRETD",
+        inception_date=datetime(2022, 6, 21).date(),
+        initial_aum=10_000_000_000.0,
+        cash_buffer_bps=10.0,
+        fee_bps=3.0,
+        description="One PM book (signal, model portfolio, 13F replay or the index) against the S&P 500.",
+    ),
+    dict(
+        fund_id="MULTI_PM",
+        name="Multi-PM platform",
+        strategy_type="ACTIVE",
+        base_ccy="USD",
+        benchmark_id="CRSP_VWRETD",
+        inception_date=datetime(2022, 6, 21).date(),
+        initial_aum=10_000_000_000.0,
+        cash_buffer_bps=10.0,
+        fee_bps=3.0,
+        description="Several PM books in one fund, trading through one shared desk.",
+    ),
 ]
 
 

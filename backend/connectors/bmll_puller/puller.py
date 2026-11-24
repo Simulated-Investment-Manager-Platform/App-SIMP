@@ -78,7 +78,17 @@ BOOK_30M_METRICS = [
     "LiquidityAroundBBO|Bid1LevelsShares",
     "LiquidityAroundBBO|Ask1LevelsShares",
     "Spread|AbsTWATicks",
+    # TCA start-to-close features (simp/data/stc_features.py): mid-price path and relative spread
+    "Open|Midpoint",
+    "High|Midpoint",
+    "Low|Midpoint",
+    "Close|Midpoint",
+    "Spread|RelTWA",
 ]
+# BMLL time-series keeps 30-minute (intraday) history from this date only; earlier requests fail with
+# 400 INVALID_DATE_RANGE. Days before it use the intraday volume curve for the time-of-day shape.
+INTRADAY_FROM = date(2025, 1, 1)
+MAX_INTRADAY_FIELDS = 48  # BMLL rejects > 50 ("Maximum is 50 for intraday metrics"; fields = metric x suffix)
 
 # SDK output name -> SIMP lake contract name (first match wins).
 RENAME = {
@@ -175,8 +185,10 @@ def _chunk_files(name: str, items: list, size: int) -> list[Path]:  # type: igno
     return out
 
 
-def _batched(name: str, items: list, size: int, fetch, keep: bool = True) -> pd.DataFrame:  # type: ignore[no-untyped-def]
-    """Run ``fetch`` per batch with progress output; each finished batch is saved and skipped on restart."""
+def _batched(name: str, items: list, size: int, fetch, keep: bool = True, tag: str = "") -> pd.DataFrame:  # type: ignore[no-untyped-def]
+    """Run ``fetch`` per batch with progress output; each finished batch is saved and skipped on restart.
+    ``tag`` (e.g. the fields and dates) joins the batch in the saved file's key, so a pull with other
+    fields or dates never reuses it."""
     import hashlib
     import time
 
@@ -186,7 +198,7 @@ def _batched(name: str, items: list, size: int, fetch, keep: bool = True) -> pd.
     for k in range(n):
         batch = items[k * size : (k + 1) * size]
         # keyed by the batch's exact inputs: a run with other dates/ISINs/listings never reuses it
-        key = hashlib.md5(repr(batch).encode()).hexdigest()[:10]
+        key = hashlib.md5((repr(batch) + tag).encode()).hexdigest()[:10]
         f = CHUNKS / f"{name}_{k:04d}_{key}.parquet" if CHUNKS else None
         if f is not None and f.exists():
             if keep:
@@ -454,18 +466,46 @@ def book_30m(listing_ids: list[int], start: date, end: date) -> pd.DataFrame:
     keep = _wanted(listing_ids[0], "30M", BOOK_30M_METRICS)
     if not keep:
         raise SystemExit("none of the 30-minute book metrics are available for this account")
-    bases = sorted({k.split("|")[0] for k in keep})
+    # A base metric returns all of its suffixes (LiquidityAroundBBO alone has 48 at 30M), and BMLL
+    # rejects intraday queries over MAX_INTRADAY_FIELDS fields: pack the bases into groups under it.
+    have = _available_names(listing_ids[0], "30M")
+    groups = _field_groups(sorted({k.split("|")[0] for k in keep}), have, MAX_INTRADAY_FIELDS)
+    key = ["ListingId", "Date", "Bucket"]
 
-    def fetch(b: list[int]) -> pd.DataFrame:
+    def one(b: list[int], bases: list[str]) -> pd.DataFrame:
         df = bmll.time_series.query(
             start_date=start, end_date=end, metric=bases, frequency="30M", object_ids=b, object_type="Listing"
         )
         df = _rename(df)
         df["Bucket"] = _bucket(df)
         df = df[(df["Bucket"] >= 0) & (df["Bucket"] <= 12)]
-        return df[["ListingId", "Date", "Bucket"] + [k for k in keep if k in df.columns]]
+        return df[key + [k for k in keep if k in df.columns]].drop_duplicates(key)
 
-    return _batched("book_30m", listing_ids, 10, fetch)
+    def fetch(b: list[int]) -> pd.DataFrame:
+        out = None
+        for bases in groups:
+            part = one(b, bases)
+            out = part if out is None else out.merge(part, on=key, how="outer")
+        return out
+
+    return _batched("book_30m", listing_ids, 10, fetch, tag=f"{sorted(keep)}{start}{end}")
+
+
+def _field_groups(bases: list[str], have: set[str], cap: int) -> list[list[str]]:
+    """Greedy packing of base metrics so each query asks for at most ``cap`` fields (suffixes)."""
+    size = {b: max(sum(1 for h in have if h == b or h.startswith(b + "|")), 1) for b in bases}
+    groups: list[list[str]] = []
+    n: list[int] = []
+    for b in sorted(bases, key=lambda x: -size[x]):
+        for k, g in enumerate(groups):
+            if n[k] + size[b] <= cap:
+                g.append(b)
+                n[k] += size[b]
+                break
+        else:
+            groups.append([b])
+            n.append(size[b])
+    return groups
 
 
 CT_COLS = {"ListingId": "int64", "Date": "datetime64[ns]", "ClassificationName": "string",
@@ -674,8 +714,13 @@ def main() -> None:
         fb.to_parquet(out / "fill_behaviour.parquet")
         print(f"fill_behaviour: {len(fb):,} rows, {len(fb.columns) - 2} metrics", flush=True)
         if a.fill_30m:
-            print("fill: 30-minute book metrics", flush=True)
-            bk = book_30m(lids, s, e)
+            s30 = max(s, INTRADAY_FROM)  # BMLL: "Historical intraday metrics only available from 2025"
+            if s30 > e:
+                print(f"fill: no 30-minute book metrics before {INTRADAY_FROM} (BMLL); skipped", flush=True)
+                print("next: uv run simp data register-bmll <out> --only fill_behaviour", flush=True)
+                return
+            print(f"fill: 30-minute book metrics from {s30} (BMLL keeps intraday history from 2025)", flush=True)
+            bk = book_30m(lids, s30, e)
             bk.to_parquet(out / "book_30m.parquet")
             print(f"book_30m: {len(bk):,} rows", flush=True)
         print("next: uv run simp data register-bmll <out> --only fill_behaviour --only book_30m", flush=True)

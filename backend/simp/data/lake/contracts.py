@@ -43,6 +43,12 @@ BOOK_30M_FIELDS: dict[str, str] = {
     "depth_bid1": "LiquidityAroundBBO|Bid1LevelsShares",
     "depth_ask1": "LiquidityAroundBBO|Ask1LevelsShares",
     "spread_ticks": "Spread|AbsTWATicks",
+    # TCA start-to-close features (simp/data/stc_features.py)
+    "mid_open": "Open|Midpoint",
+    "mid_high": "High|Midpoint",
+    "mid_low": "Low|Midpoint",
+    "mid_close": "Close|Midpoint",
+    "spread_bps": "Spread|RelTWA",
 }
 
 
@@ -88,9 +94,10 @@ CONTRACTS: dict[tuple[str, str], Contract] = {
             "securitytype": STR,
             "sharetype": STR,
             "issuernm": STR,
+            "siccd": I64,  # SIC code: sectors for book attribution (simp/data/sectors.py)
         },
         ("permno", "secinfostartdt"),
-        optional=frozenset({"issuernm", "securitytype", "sharetype"}),
+        optional=frozenset({"issuernm", "securitytype", "sharetype", "siccd"}),
     ),
     # CIZ can carry several distributions with the same ex-date and type (e.g. regular + special
     # dividend), distinguished by the distribution sequence number.

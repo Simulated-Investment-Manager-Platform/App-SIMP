@@ -9,17 +9,21 @@ gives a usable result on its own, so you can stop after any of them.
 | Phase | State | Where |
 |---|---|---|
 | 0. Scope | Done: the definition below is fixed in code | `simp/execution/fill_prob.py` (module docstring) |
-| 1. Baseline | Done: Tier A pull, `FillModel` interface, `bmll_empirical`, LOC limit fix, fill TCA, `fill_model` study | puller `--fill`, `simp/data/market.py` (`FillInputs`), `simp/analytics/fill.py`, TCA → *Probability of fill* |
-| 2. Structural | Done: `queue` model, calibrated daily to BMLL's 60 s `FillProbability` | `QueueFillModel` in `fill_prob.py` |
-| 3. ML | Waiting on Tier B data | [fill-probability-data.md](fill-probability-data.md) |
-| 4. Validate | Waiting on Tier C (Data Lab / T3) | [fill-probability-data.md](fill-probability-data.md) |
-| 5. Present | After 3–4 | |
+| 1. Baseline | Done, and corrected: BMLL's `FillProbability` turned out to be the naive rate (cancelled orders count as misses), so SIMP now converts it to the rate for an order that stays (×4.1 at L1, about ×6 at L2–5) | `bmll_empirical`; `fill.fp_definition` |
+| 2. Structural | Done: `queue` model, calibrated daily to the converted rate | `QueueFillModel` |
+| 3. ML | Model v1 trained on the pilot (good ranking, weak on unseen names); v2 ready to train on the full sample; SIMP's `surface` model reads either | notebooks 02–03, `simp data register-fill-surface`, `fill.model = surface` |
+| 4. Validate | Notebook ready: never-cancelling probe orders in BMLL's simulator against every prediction | notebook 04, `simp data register-fill-validation` |
+| 5. Present | SIMP shows the surface's ship test and the simulator check in the TCA fill panel; results write-up started | [fill-probability-results.md](fill-probability-results.md) |
 
 **To use it:**
 1. Pull the fill behaviour ([live-data-setup.md §5b](live-data-setup.md#5b-fill-behaviour-fill-models-optional)).
-2. Pick a model under **New run → Execution model → Probability of fill**, or start the **Probability
-   of fill** study (S6 in the [run guide](run-guide.md)).
-3. Read the *Probability of fill* panel on the TCA page.
+2. For the Lab-trained model, register notebook 03's and 04's zips:
+   `uv run simp data register-fill-surface simp_fill_model.zip` and
+   `uv run simp data register-fill-validation simp_fill_validation.zip`.
+3. Pick a model under **New run → Execution model → Probability of fill**, or start the **Probability
+   of fill** study (S6 in the [run guide](run-guide.md); it adds the surface step once one is registered).
+4. Read the *Probability of fill* panel on the TCA page: fill rates, the surface's ship test, and the
+   simulator check.
 
 The default, `always`, reproduces every earlier run exactly: same output and config hashes. One
 thing changes regardless of the model: LOC orders no longer fill outside their limit (none of the

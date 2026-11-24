@@ -10,6 +10,11 @@ Runs in the puller's isolated environment (``bmll`` pins NumPy < 2) with the sam
   pull       pull L3 for every row of a sample plan to
              <out>/MIC=<mic>/date=<date>/<ticker>.parquet, refusing to start above --max-gb.
              Already-downloaded files are skipped, so an interrupted pull resumes.
+  quota      the call quota of every BMLL service on this account and what is left this month
+             (``bmll.account.get_quota`` only reports time-series and reference). discover,
+             estimate, pull and T2's Trades Plus fetch all use the Data API (``apiv2``).
+
+  uv run python l3_tools.py quota
 
   uv run python l3_tools.py discover --out ../../lake_staging/bmll_l3/_discovery
   uv run python l3_tools.py estimate --plan fill_l3_plan.csv
@@ -99,6 +104,55 @@ def discover(out: Path, probe_date: date, issues_from: date, issues_to: date) ->
     print(f"discovery done: send the folder {out} to the developer", flush=True)
 
 
+# SDK entry points -> the service (and so the quota) they draw on
+SERVICE_OF = {
+    "bmll.data.* (list_tables, describe_table, get_inventory, list_known_issues, query: "
+    "trades_plus for T2, l3, l2, cbbo, trades)": "apiv2  https://api.data.bmlltech.com",
+    "bmll.time_series.* (daily analytics, puller --fill / --fill-30m, classified trades)": "time-series",
+    "bmll.reference.* (reference listings)": "reference",
+}
+
+
+def quota(out: Path | None) -> None:
+    import calendar
+    from datetime import datetime, timezone
+
+    from bmll._rest import DEFAULT_SESSION
+
+    now = datetime.now(timezone.utc).date()
+    first = now.replace(day=1)
+    last = first.replace(day=calendar.monthrange(now.year, now.month)[1])
+    q = DEFAULT_SESSION.execute("get", "account", "/quota")
+    u = DEFAULT_SESSION.execute(
+        "get", "account", "/usage", params={"start_date": first.isoformat(), "end_date": last.isoformat()}
+    )
+    if out:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "quota_raw.json").write_text(json.dumps({"quota": q, "usage": u}, indent=1, default=str))
+        print(f"  wrote {out / 'quota_raw.json'}", flush=True)
+    quotas = q.get("quota", q) if isinstance(q, dict) else {}
+    usage = u.get("usage", u) if isinstance(u, dict) else {}
+    print(f"\nBMLL call quota, {first} to {last} (UTC)", flush=True)
+    print(f"  {'service':38s} {'tier':14s} {'period':8s} {'limit':>12s} {'remaining':>12s}  used", flush=True)
+    for name, spec in sorted(quotas.items()):
+        spec = spec if isinstance(spec, dict) else {"limit": spec}
+        limit = spec.get("limit")
+        hist = usage.get(name) or []
+        remaining = hist[-1][1] if hist and isinstance(hist[-1], (list, tuple)) else limit
+        used = f"{1 - remaining / limit:.0%}" if isinstance(limit, (int, float)) and limit and remaining is not None else "?"
+        flag = "   <-- EXHAUSTED" if remaining is not None and remaining <= 0 else ""
+        print(
+            f"  {name:38s} {str(spec.get('tierName', '')):14s} {str(spec.get('period', '')):8s} "
+            f"{str(limit):>12s} {str(remaining):>12s}  {used}{flag}",
+            flush=True,
+        )
+    if not quotas:
+        print(f"  unexpected response shape; raw: {json.dumps(q, default=str)[:2000]}", flush=True)
+    print("\nwhich SDK calls draw on which service:", flush=True)
+    for calls, svc in SERVICE_OF.items():
+        print(f"  {svc:38s} {calls}", flush=True)
+
+
 def _plan(path: Path) -> pd.DataFrame:
     p = pd.read_csv(path)
     p.columns = [c.lower() for c in p.columns]
@@ -162,14 +216,27 @@ def main() -> None:
     q.add_argument("--plan", type=Path, required=True)
     q.add_argument("--out", type=Path, required=True)
     q.add_argument("--max-gb", type=float, default=20.0)
+    qu = sub.add_parser("quota")
+    qu.add_argument("--out", type=Path, help="also save the raw /quota and /usage responses here")
     a = ap.parse_args()
     login()
-    if a.cmd == "discover":
-        discover(a.out, a.probe_date, a.issues_from, a.issues_to)
-    elif a.cmd == "estimate":
-        estimate(a.plan)
-    else:
-        pull(a.plan, a.out, a.max_gb)
+    from bmll.exceptions import QuotaReachedError
+
+    try:
+        if a.cmd == "discover":
+            discover(a.out, a.probe_date, a.issues_from, a.issues_to)
+        elif a.cmd == "estimate":
+            estimate(a.plan)
+        elif a.cmd == "quota":
+            quota(a.out)
+        else:
+            pull(a.plan, a.out, a.max_gb)
+    except QuotaReachedError:
+        sys.exit(
+            "BMLL refused the call: this account's quota for the Data API (apiv2, api.data.bmlltech.com) "
+            "is used up for the period. Every bmll.data.* call is blocked until it resets or BMLL raises it "
+            "(time-series and reference have their own quotas). See `uv run python l3_tools.py quota`."
+        )
 
 
 if __name__ == "__main__":

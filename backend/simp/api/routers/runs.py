@@ -127,6 +127,12 @@ def check(cfg: dict[str, Any], _: User = Depends(current_user)) -> dict[str, Any
             )
     else:
         add("execution model", True, f"{c.execution_model} available on {label} data")
+    if c.fill.model == "surface":
+        try:
+            pinned = orch.resolve_fill_surface(c).fill.surface or ""
+            add("fill surface", True, f"Lab-trained surface {pinned[:12]}")
+        except DataMissingError as e:
+            add("fill surface", False, str(e), "simp data register-fill-surface <simp_fill_model.zip>")
     if c.fill.model != "always":
         man = lake.snapshot(snap)["manifests"]
         has, has30 = "derived/fill_daily" in man, "derived/book_30m" in man
@@ -315,6 +321,25 @@ def nav(run_id: str, _: User = Depends(current_user)) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+@router.get("/runs/{run_id}/books")
+def books(run_id: str, _: User = Depends(current_user)) -> dict[str, Any]:
+    """Per PM book: the run summary's book reports (performance against the S&P, paper-versus-
+    actual gap and its cost split, sector attribution, desk mix) and the daily book rows."""
+    r = _run(run_id)
+    data = rows("select * from book_daily where run_id=:r order by book_id, date", r=run_id)
+    daily: dict[str, list[dict[str, Any]]] = {}
+    for x in data:
+        daily.setdefault(x["book_id"], []).append(
+            {
+                k: (v if k in ("date", "book_id") or v is None else _f(v))
+                for k, v in x.items()
+                if k != "run_id"
+            }
+        )
+    summ = (r.get("summary") or {}).get("books") or {"books": []}
+    return {**summ, "daily": daily}
 
 
 @router.get("/runs/{run_id}/benchmark")

@@ -192,6 +192,32 @@ def fill_probability(run_id: str, _: User = Depends(current_user)) -> dict[str, 
     return clean_json({**f, "data_label": r.get("data_label")})
 
 
+@router.get("/fill/models")
+def fill_models(_: User = Depends(current_user)) -> dict[str, Any]:
+    """Lab-trained fill surfaces registered in this lake (latest last, with their model card's ship test and
+    validation) and the latest simulator validation (research/fill_model notebooks 03 and 04)."""
+    from simp.data.fill_surface import latest_validation, registered
+    from simp.data.lake.store import Lake
+
+    root = Lake().root
+    surfaces = []
+    for m in registered(root):
+        card = m.get("model_card") or {}
+        surfaces.append(
+            {
+                "sha256": m["sha256"],
+                "registered_at": m["registered_at"],
+                "rows": m["rows"],
+                "inputs": m["inputs"],
+                "name": card.get("name"),
+                "ship_test": card.get("ship_test"),
+                "data": card.get("data"),
+                "validation": card.get("validation"),
+            }
+        )
+    return clean_json({"surfaces": surfaces, "validation": latest_validation(root)})
+
+
 @router.get("/runs/{run_id}/netting")
 def netting(run_id: str, _: User = Depends(current_user)) -> dict[str, Any]:
     r = one("select summary from run where run_id=:r", r=run_id)

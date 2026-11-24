@@ -193,6 +193,8 @@ pm_order = Table(
     Column("filled_qty", QTY, nullable=False),
     Column("answer_key", J),
     Column("flags", J),
+    Column("book_id", String(24)),  # PM book (simp/strategies/books); null for index / generator runs
+    Column("alpha_half_life_days", Float),
     CheckConstraint("quantity > 0", name="ck_pm_qty_pos"),
     CheckConstraint("side in ('BUY','SELL')", name="ck_pm_side"),
     CheckConstraint("decision_ts <= deadline_ts", name="ck_pm_ts"),
@@ -354,6 +356,27 @@ nav_daily = Table(
     Column("cash_weight", Float),
     Column("fees_usd", USD),
     Column("trading_cost_usd", USD),
+)
+
+# one row per PM book per session; single-book runs have one book ("FUND" for index runs)
+book_daily = Table(
+    "book_daily",
+    metadata,
+    Column("run_id", String(26), ForeignKey("run.run_id", ondelete="CASCADE"), primary_key=True),
+    Column("book_id", String(24), primary_key=True),
+    Column("date", Date, primary_key=True),
+    Column("nav", USD, nullable=False),
+    Column("flow_usd", USD),
+    Column("book_return", Float),
+    Column("paper_nav", USD),  # the costless paper portfolio (Engine(paper=True))
+    Column("paper_return", Float),
+    Column("cash", USD),
+    Column("long_value", USD),
+    Column("short_value", USD),
+    Column("fees_usd", USD),
+    Column("borrow_usd", USD),
+    Column("trading_cost_usd", USD),
+    Column("turnover_usd", USD),
 )
 
 position_daily = Table(

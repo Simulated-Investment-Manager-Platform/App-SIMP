@@ -68,6 +68,36 @@ def test_run_audit_and_summary(client, run_id) -> None:  # type: ignore[no-untyp
     assert r["output_hash"] and r["data_snapshot_hashes"]["lake_snapshot"]
 
 
+def test_books_endpoint_reports_the_fund_as_one_book(client, run_id) -> None:  # type: ignore[no-untyped-def]
+    b = client.get(f"/api/runs/{run_id}/books").json()
+    assert [x["book_id"] for x in b["books"]] == ["FUND"] and list(b["daily"]) == ["FUND"]
+    fund = b["books"][0]
+    assert fund["implementation"]["available"] and fund["attribution"]["available"]
+    day = b["daily"]["FUND"][-1]
+    assert day["nav"] > 0 and day["paper_nav"] > 0
+
+
+def test_multi_book_run_persists_books(client) -> None:  # type: ignore[no-untyped-def]
+    import time
+
+    from simp.config.run_config import preset
+
+    cfg = preset("multi_pm_platform", window=WINDOW, initial_aum=1e9).model_dump(mode="json")
+    r = client.post("/api/runs", json=cfg, headers={"x-simp-user": "tanish"})
+    assert r.status_code == 200, r.text
+    rid = r.json()["run_id"]
+    for _ in range(1200):
+        s = client.get(f"/api/runs/{rid}").json()
+        if s["status"] in ("DONE", "FAILED"):
+            break
+        time.sleep(0.5)
+    assert s["status"] == "DONE", s.get("error")
+    b = client.get(f"/api/runs/{rid}/books").json()
+    assert {x["book_id"] for x in b["books"]} == {"INDEX", "MOM", "REV", "LOWVOL"} == set(b["daily"])
+    pm = client.get(f"/api/runs/{rid}/orders", params={"level": "pm", "limit": 1000}).json()
+    assert pm["total"] > 0
+
+
 def test_lineage_and_orders(client, run_id) -> None:  # type: ignore[no-untyped-def]
     page = client.get(f"/api/runs/{run_id}/orders", params={"level": "pm", "limit": 5}).json()
     assert page["total"] > 0
@@ -145,3 +175,5 @@ def test_fill_probability_endpoint(client, run_id) -> None:  # type: ignore[no-u
     assert 0 <= f["total"]["fill_rate"] <= 1
     t = client.get(f"/api/runs/{rid}/tca", params={"group_by": "main_strategy"}).json()
     assert t["groups"]
+    fm = client.get("/api/fill/models").json()
+    assert "surfaces" in fm and "validation" in fm

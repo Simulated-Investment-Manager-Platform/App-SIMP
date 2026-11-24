@@ -27,6 +27,10 @@ class When(BaseModel):
     basket: bool = False
     max_pct_expected_auction: float | None = None
     max_pct_adv: float | None = None
+    # PM books (simp/strategies/books): route by what the PM says about the order
+    urgency: list[str] | None = None  # LOW / MEDIUM / HIGH
+    max_half_life_days: float | None = None  # alpha expected to decay at least this fast
+    book: list[str] | None = None  # book_id of the PM
 
 
 class Leg(BaseModel):
@@ -148,6 +152,9 @@ class OrderContext:
     adv20: float
     expected_auction: float
     basket_key: str | None
+    urgency: str = "MEDIUM"
+    alpha_half_life_days: float | None = None
+    book_id: str | None = None
 
 
 def _matches(w: When, o: OrderContext) -> bool:
@@ -164,6 +171,14 @@ def _matches(w: When, o: OrderContext) -> bool:
     ):
         return False
     if w.max_pct_adv is not None and (not o.adv20 or o.quantity > w.max_pct_adv * o.adv20):
+        return False
+    if w.urgency is not None and o.urgency not in w.urgency:
+        return False
+    if w.max_half_life_days is not None and (
+        o.alpha_half_life_days is None or o.alpha_half_life_days > w.max_half_life_days
+    ):
+        return False
+    if w.book is not None and o.book_id not in w.book:
         return False
     return True
 

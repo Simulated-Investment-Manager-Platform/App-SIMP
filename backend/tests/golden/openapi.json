@@ -1624,6 +1624,30 @@
     ]
    }
   },
+  "/api/fill/models": {
+   "get": {
+    "description": "Lab-trained fill surfaces registered in this lake (latest last, with their model card's ship test and\nvalidation) and the latest simulator validation (research/fill_model notebooks 03 and 04).",
+    "operationId": "fill_models_api_fill_models_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Fill Models Api Fill Models Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Fill Models",
+    "tags": [
+     "tca"
+    ]
+   }
+  },
   "/api/funds": {
    "get": {
     "operationId": "funds_api_funds_get",
@@ -2219,6 +2243,51 @@
      }
     },
     "summary": "Benchmark",
+    "tags": [
+     "runs"
+    ]
+   }
+  },
+  "/api/runs/{run_id}/books": {
+   "get": {
+    "description": "Per PM book: the run summary's book reports (performance against the S&P, paper-versus-\nactual gap and its cost split, sector attribution, desk mix) and the daily book rows.",
+    "operationId": "books_api_runs__run_id__books_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "run_id",
+      "required": true,
+      "schema": {
+       "title": "Run Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Books Api Runs  Run Id  Books Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Books",
     "tags": [
      "runs"
     ]

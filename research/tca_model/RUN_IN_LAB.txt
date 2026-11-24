@@ -1,0 +1,10 @@
+SIMP TCA target, BMLL Data Lab
+
+1. Upload 01_tca_target_from_l3.ipynb and tca_l3_plan.csv to the same folder.
+2. Open the notebook, Run -> Run All Cells.
+3. When the last cell prints "done: download this file", download simp_tca_target.zip
+   (file browser, right-click -> Download).
+4. Workspace wiped or run interrupted? Run All again: finished ticker-days come back from BMLL storage (/simp_tca).
+
+Back in SIMP (backend folder):
+   uv run simp data tca-dataset --targets ~/Downloads/simp_tca_target.zip --out ../research/tca_model/tca_dataset.parquet

@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from simp.domain.enums import ExecutionModel, TimingRule
+from simp.domain.enums import ExecutionModel, Instruction, TimingRule, Urgency
 from simp.errors import DataWindowError
 
 
@@ -93,13 +93,18 @@ class FillModelParams(BaseModel):
     hashes unchanged. The other models apply to T1 and T2 continuous trading; T0 ignores them."""
 
     model_config = ConfigDict(extra="forbid")
-    model: Literal["always", "bmll_empirical", "queue"] = "always"
+    model: Literal["always", "bmll_empirical", "queue", "surface"] = "always"
     passive_share: float = Field(0.45, ge=0.0, le=1.0)  # share of lit slices posted passively first
     level: int = Field(1, ge=1, le=5)  # book level of passive postings (1 = join the near touch)
     horizon_s: float = Field(60.0, gt=0.0, le=1800.0)  # how long a posting rests before cleanup
     unfilled: Literal["cross", "expire"] = "cross"  # what happens to the unfilled remainder
     trade_through: bool = True  # queue model: the far quote reaching the order fills it
     calibrate: bool = True  # queue model: fit theta to BMLL's FillProbability per day/side/level
+    # BMLL's FillProbability counts cancelled orders as misses ("naive", checked on L3): convert it to the rate
+    # for an order that stays; "stays" uses it as it is
+    fp_definition: Literal["naive", "stays"] = "naive"
+    # surface model: sha256 of a registered Lab-trained surface; None = the latest one, pinned when the run is submitted
+    surface: str | None = None
 
 
 class TimingConfig(BaseModel):
@@ -122,12 +127,100 @@ class GeneratorConfig(BaseModel):
     instruction_mix: dict[str, float] = {"VWAP_DAY": 0.5, "ARRIVAL": 0.3, "TARGET_CLOSE": 0.2}
 
 
+SIGNALS = ("reversal", "momentum", "low_vol")
+# signal -> (rebalance sessions, lookback, skip, instruction, urgency, alpha half-life in days)
+SIGNAL_DEFAULTS: dict[str, tuple[int, int, int, str, str, float]] = {
+    "reversal": (5, 5, 0, "ARRIVAL", "HIGH", 3.0),  # last week's losers bounce: fast, urgent
+    "momentum": (21, 252, 21, "VWAP_DAY", "MEDIUM", 60.0),  # 12-1 month winners: monthly
+    "low_vol": (63, 252, 0, "TARGET_CLOSE", "LOW", 250.0),  # low trailing volatility: quarterly
+}
+
+
+class BookConfig(BaseModel):
+    """One PM book (simp/strategies/books). Where its target weights come from, how they are
+    turned into a portfolio, how it trades and what it tells the desk.
+
+    * source ``index``: S&P 500 cap weights on the index calendar (the index fund through the book
+      framework); ``file``: a model-portfolio CSV (date, permno or ticker, weight; 13F imports
+      write one); ``signal``: a rule-based PM built from CRSP prices (reversal, momentum, low_vol).
+    * construction (signal books): ``tilt`` tilts S&P weights toward the signal at an ex-ante
+      tracking error of ``te_target_bps``, long-only; ``top`` holds the top ``quantile`` long;
+      ``long_short`` is long the top and short the bottom quantile at ``gross_long`` / ``gross_short``
+      (1.0/1.0 market neutral, 1.3/0.3 a 130/30). File books hold the file's signed weights.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    book_id: str = Field("BOOK", pattern=r"^[A-Z0-9_]{1,24}$")
+    name: str | None = None
+    source: Literal["index", "file", "signal"] = "signal"
+    signal: Literal["reversal", "momentum", "low_vol"] | None = "momentum"
+    file: str | None = None
+    file_sha256: str | None = None  # pinned when the run is submitted
+    renormalize: bool = True  # file books: rescale after dropping names outside the universe
+    construction: Literal["tilt", "top", "long_short"] = "tilt"
+    weighting: Literal["cap", "equal"] = "cap"
+    quantile: float = Field(0.2, gt=0.0, le=0.5)
+    gross_long: float = Field(1.0, ge=0.0, le=3.0)
+    gross_short: float = Field(0.0, ge=0.0, le=3.0)
+    te_target_bps: float = Field(300.0, gt=0.0, le=2000.0)
+    max_weight: float = Field(0.05, gt=0.0, le=1.0)
+    lookback_sessions: int | None = Field(None, ge=2, le=504)
+    skip_sessions: int | None = Field(None, ge=0, le=63)
+    rebalance_sessions: int | None = Field(None, ge=1, le=252)
+    no_trade_band_bps: float = Field(0.0, ge=0.0, le=500.0)  # skip weight changes smaller than this
+    max_turnover: float | None = Field(None, gt=0.0, le=4.0)  # one-way, share of NAV per rebalance
+    min_ticket_usd: float = Field(0.0, ge=0.0)
+    instruction: Instruction | None = None
+    urgency: Urgency | None = None
+    alpha_half_life_days: float | None = Field(None, gt=0.0, le=2520.0)
+    exec_lag_sessions: int = Field(1, ge=1, le=5)
+    borrow_bps: float = Field(30.0, ge=0.0, le=5000.0)  # annual stock-borrow fee on short value
+    aum_share: float = Field(1.0, gt=0.0, le=1.0)  # multi_book: this book's share of the fund
+
+    @model_validator(mode="after")
+    def check(self) -> BookConfig:
+        if self.source == "signal" and self.signal is None:
+            raise ValueError("a signal book needs signal: reversal, momentum or low_vol")
+        if self.source == "file" and not self.file:
+            raise ValueError("a file book needs file (a model-portfolio CSV)")
+        if self.source == "signal":
+            if self.construction == "long_short" and self.gross_short <= 0:
+                raise ValueError("long_short needs gross_short > 0")
+            if self.construction != "long_short" and self.gross_short > 0:
+                raise ValueError("gross_short applies to construction long_short only")
+            if self.construction == "tilt" and self.gross_long != 1.0:
+                raise ValueError("tilt books are fully invested long-only (gross_long 1.0)")
+        if self.gross_long - self.gross_short > 1.0 + 1e-9:
+            raise ValueError("net exposure (gross_long - gross_short) above 1 would borrow cash")
+        return self
+
+    def defaults(self) -> tuple[int, int, int, str, str, float | None]:
+        if self.source == "signal" and self.signal:
+            reb, lb, sk, ins, urg, hl = SIGNAL_DEFAULTS[self.signal]
+        elif self.source == "index":
+            reb, lb, sk, ins, urg, hl = 63, 0, 0, "TARGET_CLOSE", "MEDIUM", None
+        else:
+            reb, lb, sk, ins, urg, hl = 1, 0, 0, "VWAP_DAY", "MEDIUM", None
+        return (
+            self.rebalance_sessions or reb,
+            self.lookback_sessions or lb,
+            sk if self.skip_sessions is None else self.skip_sessions,
+            str(self.instruction or ins),
+            str(self.urgency or urg),
+            self.alpha_half_life_days if self.alpha_half_life_days is not None else hl,
+        )
+
+
 class RunConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = "S&P 500 index fund"
     fund_id: str = "SP500_INDEX"
-    strategy: Literal["index_replication", "synthetic_generator"] = "index_replication"
+    strategy: Literal["index_replication", "synthetic_generator", "active_book", "multi_book"] = (
+        "index_replication"
+    )
+    books: list[BookConfig] = Field(default_factory=list)  # active_book: one; multi_book: two or more
+    paper: bool = True  # also run the costless paper portfolio (analytics only; not in the hash)
     seed: int = 42
     window: Window = Window()
     initial_aum: float = 10_000_000_000.0
@@ -159,12 +252,28 @@ class RunConfig(BaseModel):
             raise ValueError(
                 "fill models apply to T1 and T2 continuous trading; T0 fills everything at the close"
             )
+        if self.strategy == "active_book" and len(self.books) != 1:
+            raise ValueError("active_book runs one book (books: [ ... ]); use multi_book for several")
+        if self.strategy == "multi_book":
+            if len(self.books) < 2:
+                raise ValueError("multi_book needs two or more books")
+            if abs(sum(b.aum_share for b in self.books) - 1.0) > 1e-6:
+                raise ValueError("multi_book aum_share values must sum to 1")
+        if self.strategy in ("index_replication", "synthetic_generator") and self.books:
+            raise ValueError(f"{self.strategy} takes no books")
+        ids = [b.book_id for b in self.books]
+        if len(set(ids)) != len(ids):
+            raise ValueError("book_id values must be unique")
         return self
 
     def canonical_json(self) -> str:
-        data: dict[str, Any] = self.model_dump(mode="json", exclude={"study_id", "study_step", "label"})
+        data: dict[str, Any] = self.model_dump(
+            mode="json", exclude={"study_id", "study_step", "label", "paper"}
+        )
         if self.fill == FillModelParams():  # configs from before fill models keep their hash
             data.pop("fill")
+        if not self.books:  # configs from before PM books keep their hash
+            data.pop("books")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     def config_hash(self) -> str:
@@ -185,6 +294,83 @@ PRESETS: dict[str, dict[str, Any]] = {
         "execution_model": "T0",
         "flows": FlowConfig.from_preset("none").model_dump(),
         "fee_bps": 0.0,
+    },
+    "active_momentum": {
+        "name": "Momentum PM, S&P tilt at 300 bps tracking error",
+        "fund_id": "ACTIVE_BOOK",
+        "strategy": "active_book",
+        "books": [{"book_id": "MOM", "source": "signal", "signal": "momentum"}],
+    },
+    "active_reversal_ls": {
+        "name": "Short-term reversal PM, market neutral long-short",
+        "fund_id": "ACTIVE_BOOK",
+        "strategy": "active_book",
+        "books": [
+            {
+                "book_id": "REV",
+                "source": "signal",
+                "signal": "reversal",
+                "construction": "long_short",
+                "gross_long": 1.0,
+                "gross_short": 1.0,
+                "weighting": "equal",
+                "no_trade_band_bps": 5.0,
+            }
+        ],
+    },
+    "active_low_vol": {
+        "name": "Low-volatility PM, top quintile long-only",
+        "fund_id": "ACTIVE_BOOK",
+        "strategy": "active_book",
+        "books": [{"book_id": "LOWVOL", "source": "signal", "signal": "low_vol", "construction": "top"}],
+    },
+    "active_130_30": {
+        "name": "Momentum 130/30",
+        "fund_id": "ACTIVE_BOOK",
+        "strategy": "active_book",
+        "books": [
+            {
+                "book_id": "MOM130",
+                "source": "signal",
+                "signal": "momentum",
+                "construction": "long_short",
+                "gross_long": 1.3,
+                "gross_short": 0.3,
+            }
+        ],
+    },
+    "index_via_books": {
+        "name": "S&P 500 index fund through the book framework (known answer)",
+        "fund_id": "ACTIVE_BOOK",
+        "strategy": "active_book",
+        "books": [{"book_id": "INDEX", "source": "index", "signal": None}],
+    },
+    "multi_pm_platform": {
+        "name": "Multi-PM platform: index, momentum, reversal, low vol on one desk",
+        "fund_id": "MULTI_PM",
+        "strategy": "multi_book",
+        "books": [
+            {"book_id": "INDEX", "source": "index", "signal": None, "aum_share": 0.4},
+            {"book_id": "MOM", "source": "signal", "signal": "momentum", "aum_share": 0.25},
+            {
+                "book_id": "REV",
+                "source": "signal",
+                "signal": "reversal",
+                "construction": "long_short",
+                "gross_long": 1.0,
+                "gross_short": 1.0,
+                "weighting": "equal",
+                "no_trade_band_bps": 5.0,
+                "aum_share": 0.15,
+            },
+            {
+                "book_id": "LOWVOL",
+                "source": "signal",
+                "signal": "low_vol",
+                "construction": "top",
+                "aum_share": 0.2,
+            },
+        ],
     },
     "phase1_generator": {
         "name": "Phase 1 random order generator",

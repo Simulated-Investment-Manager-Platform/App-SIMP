@@ -98,5 +98,6 @@ risk-bid fills use. Restart the API, or run `simp db upgrade`, before submitting
   results of existing default-policy runs.
 * Trading over several days, pre-positioning before an index event, tolerance bands, futures
   overlays and block or conditional orders.
-* The index fund's PM sends every order as `TARGET_CLOSE`, so the `VWAP_DAY` and `ARRIVAL` rules
-  only see orders from the synthetic order generator.
+* The index fund's PM sends every order as `TARGET_CLOSE`. PM books ([PM books](pm-books.md)) send
+  `ARRIVAL`, `VWAP_DAY` or `TARGET_CLOSE` with an urgency and an alpha half-life, which a policy can
+  route on (`urgency`, `max_half_life_days`, `book`; see the `pm_books` policy).

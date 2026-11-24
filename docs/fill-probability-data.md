@@ -5,6 +5,41 @@ writes the labelling, training and validation code.** Phases 0–2 (the BMLL dai
 metrics, the empirical and queue models) need nothing from this page. They use the normal
 `puller.py` pull.
 
+## Route A (use this): everything inside the BMLL Data Lab
+
+The Data API route below (Route B) is blocked while the account's `apiv2` quota is used up. It
+also leaves the open question of whether L3 may leave the Lab at all. So the work runs **inside
+the Data Lab** with its own data access (`bmll2`), and only packaged results come back here.
+
+| Step | You do (in the Lab) | Hand back | Unblocks |
+|---|---|---|---|
+| L1 | Upload [`research/fill_model/01_data_lab_discovery.ipynb`](../research/fill_model/01_data_lab_discovery.ipynb), **Run All**, download `simp_lab_discovery.zip` | the zip | Notebook 02 |
+| L2 | Upload [`02_label_postings_from_l3.ipynb`](../research/fill_model/02_label_postings_from_l3.ipynb) and [`fill_l3_plan.csv`](../research/fill_model/fill_l3_plan.csv) (56 names, 1,144 ticker-days: the 48-name stratified plan plus the pilot) to the same Lab folder, **Run All** (8 workers, about 1–3 h), download `simp_fill_l3.zip` | per-ticker-day surface and BMLL check, schema, run log | notebooks 03 and 04 (they read the labelled postings left in the Lab) |
+| L3 | Upload [`03_train_fill_model.ipynb`](../research/fill_model/03_train_fill_model.ipynb) (v2), **Run All** (30–90 min), download `simp_fill_model.zip` | surface v2, model card with the ship test, validation by name, re-measured conversion factors | `uv run simp data register-fill-surface simp_fill_model.zip` |
+| L4 | Upload [`04_simulator_validation.ipynb`](../research/fill_model/04_simulator_validation.ipynb), **Run All**, download `simp_fill_validation.zip` | simulated fills of never-cancelling probes vs every prediction | `uv run simp data register-fill-validation simp_fill_validation.zip` |
+
+L1 and the L2 pilot are done (2026-11-19; findings in [research/fill_model/README.md](../research/fill_model/README.md)).
+The Lab serves L3 per stock-day through `bmll2`, and the simulator and its examples are
+installed. Notebook 02 keeps the order-level table in the Lab and brings back only aggregated cells of at least five
+orders, unless you set `EXPORT_POSTINGS = True`.
+
+Notebook 01 makes no Data API calls and downloads no market data. It records:
+- the Lab environment: CPUs, memory, disk, installed packages;
+- every public `bmll2` function and class, with signatures and docstrings, which is how the Lab
+  documents itself;
+- which functions load L3 and trades, and with which parameters;
+- the `bmll2.simulation` classes;
+- a one-ticker L3 probe, run only if the loader can filter by ticker, and saving column types and
+  event codes but no rows unless `SAVE_SAMPLES = True`;
+- any BMLL example notebooks it finds in the Lab.
+
+If some steps show FAIL, send the zip anyway: `errors.log` says why, and that is enough to write notebook 02.
+
+Questions for BMLL are then only the ones the Lab can't answer, mainly rights (what may leave the Lab)
+and possibly compute limits. Hold the email until L1 is back.
+
+## Route B: the Data API from your machine (blocked by quota for now)
+
 The order below matters. Each step's output decides how the next step is done.
 
 | Step | You do | Hand back | Unblocks |

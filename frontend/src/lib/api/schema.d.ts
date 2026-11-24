@@ -528,6 +528,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{run_id}/books": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Books
+         * @description Per PM book: the run summary's book reports (performance against the S&P, paper-versus-
+         *     actual gap and its cost split, sector attribution, desk mix) and the daily book rows.
+         */
+        get: operations["books_api_runs__run_id__books_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{run_id}/benchmark": {
         parameters: {
             query?: never;
@@ -801,6 +822,27 @@ export interface paths {
          *     non-fills. From the run summary; runs from before fill models report ``available: false``.
          */
         get: operations["fill_probability_api_runs__run_id__tca_fill_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fill/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fill Models
+         * @description Lab-trained fill surfaces registered in this lake (latest last, with their model card's ship test and
+         *     validation) and the latest simulator validation (research/fill_model notebooks 03 and 04).
+         */
+        get: operations["fill_models_api_fill_models_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2224,6 +2266,39 @@ export interface operations {
             };
         };
     };
+    books_api_runs__run_id__books_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     benchmark_api_runs__run_id__benchmark_get: {
         parameters: {
             query?: {
@@ -2816,6 +2891,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fill_models_api_fill_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };

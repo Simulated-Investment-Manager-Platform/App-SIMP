@@ -17,6 +17,7 @@ import polars as pl
 from simp.accounting.calendar import SessionCalendar
 from simp.data.lake.store import Lake
 from simp.data.mapping.isin import exch_to_mic
+from simp.data.sectors import sic_to_sector
 from simp.errors import LookAheadError
 
 # Distribution types the engine understands: CD cash dividend, FS forward split, SO spin-off,
@@ -155,6 +156,7 @@ class MarketData:
     bar_loader: Callable[[int], tuple[np.ndarray, np.ndarray, np.ndarray] | None] | None = None
     # BMLL fill behaviour (fill models); None when the snapshot has no derived/fill_daily
     fill: FillInputs | None = None
+    sector: list[str] = field(default_factory=list)  # per name, from SIC (simp/data/sectors.py)
     _horizon: int | None = None
 
     @property
@@ -275,6 +277,11 @@ def load_market(snapshot: str, lake_root: str | None = None) -> MarketData:
             prim[int(p)] = mic
     tickers = [tick.get(int(p), str(p)) for p in permnos]
     primary = [prim.get(int(p), "XNYS") for p in permnos]
+    # latest SIC code -> sector (book attribution); snapshots pulled before siccd was added have none
+    sic: dict[int, int] = {}
+    if "siccd" in secinfo.columns:
+        sic = {int(p_): int(c_) for p_, c_ in secinfo.select("permno", "siccd").iter_rows() if c_}
+    sector = [sic_to_sector(sic.get(int(p))) for p in permnos]
 
     vs = lake.read(snapshot, "derived", "venue_share")
     vshare = np.zeros((N, len(VENUES)))
@@ -330,6 +337,7 @@ def load_market(snapshot: str, lake_root: str | None = None) -> MarketData:
         cal=cal,
         permnos=permnos,
         tickers=tickers,
+        sector=sector,
         primary=primary,
         listing_id=listing,
         prc=prc,

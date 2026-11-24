@@ -24,6 +24,10 @@ class Reason(StrEnum):
     CASH_SWEEP = "CASH_SWEEP"
     CORP_ACTION = "CORP_ACTION"
     SYNTHETIC_TEST = "SYNTHETIC_TEST"
+    # active books (simp/strategies/books)
+    ENTRY = "ENTRY"  # a new position
+    EXIT = "EXIT"  # a position closed out
+    REBALANCE = "REBALANCE"  # a resize toward the book's target
 
 
 class DecisionPriceSource(StrEnum):

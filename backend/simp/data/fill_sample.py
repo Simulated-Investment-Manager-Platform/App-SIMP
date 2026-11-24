@@ -1,7 +1,7 @@
 """Stratified L3 sample plan for the Phase 3 fill model (docs/fill-probability-data.md, B3).
 
 Names: S&P members in the window, in 4 strata of tick-constrained (median spread <= 1.2 ticks)
-or not x ADV above or below the members' median, an equal number per stratum (names a run
+or not x ADV above or below the median of that tick group, an equal number per stratum (names a run
 traded most are taken first when a run is given, the rest by a seeded draw). Days: the quarterly
 rebalance sessions in the window, the two most volatile sessions, then ordinary sessions spread
 evenly across the months.
@@ -62,9 +62,17 @@ def sample_plan(
     ticks = np.nanmedian(md.spread_bps[win] * md.prc[win] / 1e4 / TICK, axis=0)
     adv = np.nanmedian(md.adv20[win], axis=0)
     cand = np.flatnonzero(mem & np.isfinite(ticks) & np.isfinite(adv))
-    med_adv = float(np.median(adv[cand]))
+    constrained = ticks <= 1.2
+    # ADV is split at the median *within* each tick group: constrained names are nearly all high-volume, so an
+    # overall split would leave the constrained / lower-volume stratum almost empty
+    med = {
+        g: float(np.median(adv[cand][constrained[cand] == g])) if (constrained[cand] == g).any() else 0.0
+        for g in (True, False)
+    }
     stratum = {
-        int(j): f"{'constrained' if ticks[j] <= 1.2 else 'wide'}_{'high' if adv[j] >= med_adv else 'low'}_adv"
+        int(
+            j
+        ): f"{'constrained' if constrained[j] else 'wide'}_{'high' if adv[j] >= med[bool(constrained[j])] else 'low'}_adv"
         for j in cand
     }
     rng = np.random.default_rng(seed)

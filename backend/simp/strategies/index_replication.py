@@ -34,6 +34,7 @@ UNSUPPORTED = ("SO", "RI", "MG")
 class IndexReplication:
     name = "index_replication"
     version = "1.0"
+    allow_short = False  # books that may short also cover short positions on corporate-action exits
 
     def bind(self, e: Engine) -> None:
         self.e = e
@@ -229,39 +230,8 @@ class IndexReplication:
     def evening(self, i: int) -> list[PmOrder]:
         e = self.e
         md = e.md
+        self._ca_exits(i)
         out: list[PmOrder] = []
-        # corporate-action exits: an unsupported event declared today on a held name
-        excl = None
-        day = md.sessions[i]
-        pending_events = [
-            k
-            for k, a in enumerate(md.actions)
-            if a.kind in UNSUPPORTED and a.declared is not None and a.declared <= day < a.ex
-        ]
-        exiting: set[int] = set()
-        for k in pending_events:  # re-checked daily: a partly filled exit is re-issued
-            a = md.actions[k]
-            excl = excl if excl is not None else self.excluded(i)
-            if a.j not in excl or i + 1 > e.i1 or md.sessions[i + 1] >= a.ex:
-                continue
-            # one exit per security: a delisting can carry several rows (e.g. CIZ cash + stock legs)
-            if a.j in exiting:
-                continue
-            exiting.add(a.j)
-            # cancel any not-yet-executed buys decided before the event was declared
-            for orders in e.pending_pm.values():
-                for o in list(orders):
-                    if o.permno == a.permno and o.side == "BUY":
-                        orders.remove(o)
-                        o.status = "CANCELLED"
-                        o.flags.append("EXCLUDED_AFTER_DECISION")
-            held = e.projected_holdings(10**9)[a.j]
-            if held > 0:
-                d = self._decision(i, "CORP_ACTION_EXIT", i + 1)
-                out.append(self._order(d, a.j, -held, Reason.CORP_ACTION, float(md.prc[i, a.j]), i + 1))
-        # schedule exits now so the same evening's basket sees them in projected holdings
-        e._schedule(out)
-        out = []
         if i in self.quarterly:
             xi, mi = self.quarterly[i]
             out += self._basket(i, xi, mi, "QUARTERLY_REBALANCE", e.nav, e.projected_holdings(xi))
@@ -283,6 +253,42 @@ class IndexReplication:
                 if q > 0:
                     out.append(self._order(d, j, q, Reason.INDEX_ADD, px, xi))
         return out
+
+    def _ca_exits(self, i: int) -> None:
+        """Corporate-action exits: an unsupported event declared today on a held name. Scheduled
+        at once so the same evening's basket sees them in projected holdings."""
+        e = self.e
+        md = e.md
+        out: list[PmOrder] = []
+        excl = None
+        day = md.sessions[i]
+        pending_events = [
+            k
+            for k, a in enumerate(md.actions)
+            if a.kind in UNSUPPORTED and a.declared is not None and a.declared <= day < a.ex
+        ]
+        exiting: set[int] = set()
+        for k in pending_events:  # re-checked daily: a partly filled exit is re-issued
+            a = md.actions[k]
+            excl = excl if excl is not None else self.excluded(i)
+            if a.j not in excl or i + 1 > e.i1 or md.sessions[i + 1] >= a.ex:
+                continue
+            # one exit per security: a delisting can carry several rows (e.g. CIZ cash + stock legs)
+            if a.j in exiting:
+                continue
+            exiting.add(a.j)
+            # cancel any not-yet-executed buys decided before the event was declared
+            for orders in e.pending_pm.values():
+                for o in list(orders):
+                    if o.permno == a.permno and (o.side == "BUY" or self.allow_short):
+                        orders.remove(o)
+                        o.status = "CANCELLED"
+                        o.flags.append("EXCLUDED_AFTER_DECISION")
+            held = e.projected_holdings(10**9)[a.j]
+            if held > 0 or (self.allow_short and held < 0):
+                d = self._decision(i, "CORP_ACTION_EXIT", i + 1)
+                out.append(self._order(d, a.j, -held, Reason.CORP_ACTION, float(md.prc[i, a.j]), i + 1))
+        e._schedule(out)
 
     def morning(self, i: int) -> list[PmOrder]:
         """Cash-flow orders: invest net cash above the buffer pro rata to target weights,

@@ -1,0 +1,31 @@
+SIMP fill probability - what to run in the BMLL Data Lab
+=========================================================
+
+Everything goes in the SAME Lab folder you used for the pilot (the one that already has
+the simp_fill_l3/ folder in it). Upload all four files there, replacing older copies:
+
+  02_label_postings_from_l3.ipynb
+  03_train_fill_model.ipynb
+  04_simulator_validation.ipynb
+  fill_l3_plan.csv              (56 names, 1,144 ticker-days; notebook 02 reads it)
+
+Then, one at a time, open the notebook and choose Run -> Run All Cells.
+Wait for the last cell to print "Download ...zip" before starting the next one.
+
+  1. 02_label_postings_from_l3.ipynb   about 1-3 hours (8 ticker-days in parallel)
+       -> download simp_fill_l3.zip
+       If it stops part-way (kernel restart, timeout), just Run All again:
+       finished ticker-days are skipped.
+
+  2. 03_train_fill_model.ipynb         about 30-90 minutes
+       -> download simp_fill_model.zip
+       Its last line says whether the model passed the ship test.
+
+  3. 04_simulator_validation.ipynb     about 30-90 minutes (24 ticker-days in the simulator)
+       -> download simp_fill_validation.zip
+
+Download: file browser on the left, right-click the zip -> Download.
+Send the three zips back. You do not need to change any setting in the notebooks.
+
+Nothing order-level leaves the Lab: the zips hold aggregated tables, the model's lookup
+table and validation statistics only.

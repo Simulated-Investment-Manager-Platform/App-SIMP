@@ -20,6 +20,7 @@ const CUTS = [
 /** Probability of fill (docs/fill-probability.md): passive postings, fill rate realised vs predicted, cost of non-fills. */
 export function FillPanel({ runId }: { runId: string }) {
   const q = useJson(["tca-fill", runId], `/runs/${runId}/tca/fill`);
+  const models = useJson(["fill-models"], "/fill/models");
   const [cut, setCut] = React.useState<(typeof CUTS)[number][0]>("by_half_hour");
   if (q.error) return <ErrorBox error={q.error} />;
   if (q.isLoading) return <Skeleton className="h-40" />;
@@ -75,9 +76,74 @@ export function FillPanel({ runId }: { runId: string }) {
         </div>
       </div>
       <DataTable data={groups} height="auto" className="rounded-none border-x-0 border-b-0" columns={cols} rowKey={(r: any) => r.key} />
+      <SurfaceCard surface={f.params?.surface} models={models.data} />
+      <ValidationCard validation={models.data?.validation} />
     </Card>
   );
 }
+
+/** The run's Lab-trained surface (Phase 3) and its ship test, when the run used one. */
+function SurfaceCard({ surface, models }: { surface?: string | null; models?: any }) {
+  if (!surface) return null;
+  const m = (models?.surfaces ?? []).find((x: any) => x.sha256 === surface);
+  const ship = m?.ship_test;
+  return (
+    <div className="border-t border-line p-4">
+      <CardHeader
+        title="Lab-trained surface (Phase 3)"
+        subtitle={`${m?.name ?? "surface"} · ${surface.slice(0, 12)} · ${num(m?.data?.postings_used)} postings, ${m?.data?.tickers?.length ?? "?"} names`}
+        className="border-0 px-0"
+        right={ship ? <Badge tone={ship.ship ? "good" : "serious"}>{ship.ship ? "Ship test passed" : "Ship test not passed"}</Badge> : undefined}
+      />
+      {ship?.median_name_ece_60s && (
+        <div className="grid grid-cols-3 gap-3">
+          <Stat label="By-name ECE 60 s: model" value={<span className="num">{pct(ship.median_name_ece_60s.model, 1)}</span>} sub={`threshold ${pct(ship.threshold, 0)}`} />
+          <Stat label="Lookup table" value={<span className="num">{pct(ship.median_name_ece_60s.lookup, 1)}</span>} />
+          <Stat label="Phase 1 (corrected)" value={<span className="num">{pct(ship.median_name_ece_60s.phase1, 1)}</span>} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Phase 4: never-cancelling probe orders replayed in BMLL's simulator against each prediction. */
+function ValidationCard({ validation }: { validation?: any }) {
+  const [pred, setPred] = React.useState<string>("phase1");
+  if (!validation?.summary?.length) return null;
+  const preds: string[] = Array.from(new Set((validation.summary as any[]).map((r) => r.predictor)));
+  const sel = preds.includes(pred) ? pred : preds[0];
+  const bins = (validation.calibration ?? [])
+    .filter((r: any) => r.predictor === sel && r.tau_s === 60)
+    .map((r: any) => ({ lo: 0, hi: 1, n: r.n, posted_qty: r.n, predicted: r.predicted, realised: r.simulated }));
+  const rows = (validation.summary as any[]).filter((r) => r.tau_s === 60);
+  return (
+    <div className="border-t border-line p-2">
+      <CardHeader
+        title="Checked against BMLL's simulator (Phase 4)"
+        subtitle={`${num(validation.verdict?.probes)} never-cancelling probe orders over ${num(validation.verdict?.ticker_days)} ticker-days, replayed in bmll2.simulation · registered ${String(validation.registered_at ?? "").slice(0, 10)}`}
+        className="border-0"
+        right={
+          <Select aria-label="Predictor" value={sel} onChange={(e) => setPred(e.target.value)}>
+            {preds.map((p) => <option key={p} value={p}>{p}</option>)}
+          </Select>
+        }
+      />
+      <div className="grid gap-4 xl:grid-cols-2">
+        <div className="min-w-0"><FillCalibration bins={bins} /></div>
+        <DataTable data={rows} height="auto" columns={valCols} rowKey={(r: any) => `${r.predictor}-${r.tau_s}`} />
+      </div>
+    </div>
+  );
+}
+
+const valCols: Col<any>[] = [
+  { header: "Predictor (60 s)", accessorKey: "predictor" },
+  { header: "Probes", accessorKey: "probes", cell: (c) => num(c.getValue()), meta: { num: true } },
+  { header: "Simulated", accessorKey: "simulated_rate", cell: (c) => pct(c.getValue(), 1), meta: { num: true } },
+  { header: "Predicted", accessorKey: "predicted_mean", cell: (c) => pct(c.getValue(), 1), meta: { num: true } },
+  { header: "Bias", accessorKey: "bias", cell: (c) => pct(c.getValue(), 1), meta: { num: true } },
+  { header: "ECE", accessorKey: "ece", cell: (c) => pct(c.getValue(), 1), meta: { num: true } },
+];
 
 const cols: Col<any>[] = [
   { header: "Group", accessorKey: "key" },

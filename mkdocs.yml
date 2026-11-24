@@ -5,6 +5,10 @@ nav:
   - Setup from zero: setup-from-zero.md
   - Live data setup: live-data-setup.md
   - Run guide: run-guide.md
+  - Desk strategies: desk-strategies.md
+  - PM books: pm-books.md
   - Operations: operations.md
   - Fill probability: fill-probability.md
   - Fill probability data (Tier B/C): fill-probability-data.md
+  - Fill probability results: fill-probability-results.md
+  - TCA regression data: tca-regression.md

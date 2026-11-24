@@ -40,9 +40,24 @@ DATA_END = date(2026, 7, 31)
 N_MINUTES = 390
 LIT = ["XNYS", "XNAS", "ARCX", "BATS", "EDGX", "IEXG", "MEMX"]
 SECTORS = ["TECH", "HLTH", "FINL", "COND", "COMM", "INDU", "CONS", "ENRG", "UTIL", "REAL", "MATR"]
+# a representative SIC code per synthetic sector (simp/data/sectors.py maps SIC back to these)
+SECTOR_SIC = {
+    "TECH": 7372,
+    "HLTH": 2834,
+    "FINL": 6020,
+    "COND": 5311,
+    "COMM": 4813,
+    "INDU": 3560,
+    "CONS": 2000,
+    "ENRG": 1311,
+    "UTIL": 4911,
+    "REAL": 6798,
+    "MATR": 2800,
+}
 
 
 BOOK_30M_SESSIONS = 63
+STAY_UPLIFT = (4.1, 6.4, 6.2, 6.1, 5.6)  # mirrors simp.execution.fill_prob.STAY_UPLIFT
 DEPTH_CUM = np.array([1.0, 1.9, 2.75, 3.55, 4.3])  # cumulative depth on the best L levels / level 1
 DEPTH_30M = np.array([0.55, 0.8, 0.95, 1.0, 1.05, 1.1, 1.1, 1.1, 1.05, 1.05, 1.0, 0.95, 0.9])
 SPREAD_30M = np.array([1.6, 1.25, 1.1, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.98, 0.95])
@@ -109,7 +124,9 @@ def _fill_behaviour(
             # quotes move less than a 1-second Brownian mid: psi = 0.3 (the model calibrates its own)
             ptt = np.minimum(1.0, 2.0 * _phi(-(spread_px + (lv - 1) * 0.01) / (0.3 * sig_px * np.sqrt(60.0))))
             cols[f"TWALiquidityAroundBBO|{side}{lv}LevelsShares"] = np.round(depth)
-            cols[f"FillProbability|{side}{lv}"] = np.clip(1.0 - (1.0 - ptt) * (1.0 - pq), 0.0, 1.0)
+            # BMLL publishes the naive rate (cancelled orders count as misses): the stays rate / the uplift
+            stays = np.clip(1.0 - (1.0 - ptt) * (1.0 - pq), 0.0, 1.0)
+            cols[f"FillProbability|{side}{lv}"] = stays / STAY_UPLIFT[lv - 1]
     cols["Spread|AbsTWATicks"] = ticks
     fp1 = 0.5 * (cols["FillProbability|Bid1"] + cols["FillProbability|Ask1"])
     cols["EBBOOrderPercentage|Filled"] = 100.0 * 0.5 * fp1
@@ -145,7 +162,24 @@ def _fill_behaviour(
             "Spread|AbsTWATicks": ticks[rep] * SPREAD_30M[b],
         }
     )
-    return fb, bk
+    # mid-price path and relative spread per bucket (TCA start-to-close features). Drawn after the
+    # columns above, so adding them left those unchanged. Intraday variance follows the volume curve;
+    # the last bucket closes at the day's price.
+    n_d = len(idx)
+    sd = (sigma_d[idx][:, None] * np.sqrt(w / w.sum())[None, :]).reshape(-1)
+    lr = (r.normal(0.0, 1.0, len(rep)) * sd).reshape(n_d, nb)
+    after = np.cumsum(lr[:, ::-1], axis=1)[:, ::-1] - lr  # sum of the returns after each bucket
+    c = px[idx][:, None] * np.exp(-after)
+    o = np.concatenate([(px[idx] * np.exp(-lr.sum(axis=1)))[:, None], c[:, :-1]], axis=1)
+    o, c = o.reshape(-1), c.reshape(-1)
+    ext = np.abs(r.normal(0.0, 0.5, (2, len(rep)))) * sd
+    return fb, bk.with_columns(
+        pl.Series("Open|Midpoint", o),
+        pl.Series("High|Midpoint", np.maximum(o, c) * np.exp(ext[0])),
+        pl.Series("Low|Midpoint", np.minimum(o, c) * np.exp(-ext[1])),
+        pl.Series("Close|Midpoint", c),
+        pl.Series("Spread|RelTWA", spread_bps[rep] * SPREAD_30M[b] * np.exp(r.normal(0.0, 0.05, len(rep)))),
+    )
 
 
 @dataclass
@@ -524,6 +558,7 @@ def generate(seed: int = 20260321, start: date = DATA_START, end: date = DATA_EN
                     securitytype="EQTY",
                     sharetype="NS",
                     issuernm=iss,
+                    siccd=SECTOR_SIC[SECTORS[int(sector[j])]],
                 )
             )
             sec_rows.append(
@@ -538,6 +573,7 @@ def generate(seed: int = 20260321, start: date = DATA_START, end: date = DATA_EN
                     securitytype="EQTY",
                     sharetype="NS",
                     issuernm=iss,
+                    siccd=SECTOR_SIC[SECTORS[int(sector[j])]],
                 )
             )
         else:
@@ -553,6 +589,7 @@ def generate(seed: int = 20260321, start: date = DATA_START, end: date = DATA_EN
                     securitytype="EQTY",
                     sharetype="NS" if j != sc_b else "A",
                     issuernm=iss,
+                    siccd=SECTOR_SIC[SECTORS[int(sector[j])]],
                 )
             )
     secinfo = pl.DataFrame(sec_rows).with_columns(pl.col("secinfostartdt", "secinfoenddt").cast(pl.Date))

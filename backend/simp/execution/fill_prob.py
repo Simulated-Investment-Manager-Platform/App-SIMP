@@ -42,13 +42,26 @@ queue           Level 2, a queue-depletion model.
                 In simulation the trade-through channel is read off the realised mid path (the
                 distance scaled by 1/psi), so passive fills cluster where the price moved through
                 the order, which is adverse selection, and it shows up in the markouts.
-dark postings   both models: no queue; contra-side dark volume at half the name's dark rate
+surface         Phase 3. A Lab-trained table (research/fill_model notebook 03, registered with
+                ``simp data register-fill-surface``; the run pins its sha256 in ``fill.surface``) of P(full fill)
+                and P(any fill) by 1 / 10 / 60 / 300 s over a grid of inputs SIMP supplies from BMLL's daily and
+                30-minute metrics: side, level, size (and size / mean inserted size), queue ahead (same price, or
+                everything ahead = depth on the best L levels), queue in minutes of flow, spread in ticks,
+                expected executions per minute on the order's side, half hour, price, BMLL's naive
+                FillProbability. Interpolated, horizon by piecewise-constant hazard between the knots.
+dark postings   all models: no queue; contra-side dark volume at half the name's dark rate
                 (dark share x continuous volume) arrives as compound Poisson; P[V_dark >= qty].
 
-Assumptions to confirm with BMLL (docs/fill-probability-data.md, questions 1-4)
-  * FillProbability is read as a complete fill of an order of average size, measured from insertion;
-    values above 1.5 are read as percentages.
-  * TWALiquidityAroundBBO|{Bid,Ask}{L}LevelsShares is cumulative over the best L levels.
+What BMLL's FillProbability measures (checked on L3 in the Data Lab, research/fill_model, 2026-11-19)
+  * It is the *naive* rate: the share of orders placed at that level that completely filled within 60 s,
+    with cancelled orders counted as misses (mean absolute error 0.016 against our naive rate over 320
+    ticker-day-side-level cells; 0.20 against the rate for an order that stays). SIMP's postings never cancel,
+    so with ``fill.fp_definition = "naive"`` (default) it is converted to the stays rate by a per-level factor
+    measured on the pilot (Kaplan-Meier stays rate / BMLL rate, 8 names x 4 days): ``STAY_UPLIFT``, capped at
+    ``STAY_CAP`` and flagged FP_NAIVE_UPLIFT. ``"stays"`` uses BMLL's number as it is (the Phase 1 reading).
+  * Values above 1.5 are read as percentages.
+  * TWALiquidityAroundBBO|{Bid,Ask}{L}LevelsShares is read as cumulative over the best L levels; BMLL's own
+    L3 ``size_ahead`` also counts the better levels (it equals our same-price queue at level 1 exactly).
   * ExecutedVolume|Bid is the volume of resting bids that executed (passive buys), so a passive
     buy is depleted by ExecutedVolume|Bid; it is spread over the 23,400 s continuous session.
 Same-day BMLL values describe the market the order is simulated in (as T2 uses the same day's
@@ -77,8 +90,20 @@ TICK = 0.01
 BMLL_HORIZON_S = 60.0
 THETA_LO, THETA_HI = 1e-3, 1e3
 TT_MAX_SHARE = 0.5  # trade-through may explain at most half of BMLL's fill probability
-# Level-1 priors when a name/day has no BMLL fill data (flagged NO_BMLL_FILL_DATA)
+# Level-1 priors when a name/day has no BMLL fill data (flagged NO_BMLL_FILL_DATA); already stays rates
 PRIOR_P60 = (0.30, 0.15, 0.08, 0.05, 0.03)
+# BMLL FillProbability (naive: cancels count as misses) -> P(full fill within 60 s | the order stays), by level.
+# Pilot, 2026-11-19: mean Kaplan-Meier stays rate / mean BMLL rate over 8 names x 4 days x 2 sides
+# (L1 0.441/0.108, L2 0.306/0.048, L3 0.211/0.034, L4 0.147/0.024, L5 0.107/0.019).
+STAY_UPLIFT = (4.1, 6.4, 6.2, 6.1, 5.6)
+STAY_CAP = 0.98
+
+
+def stay_p60(fp: float, level: int, definition: str) -> tuple[float, tuple[str, ...]]:
+    """BMLL's 60 s FillProbability as the probability for a posting that stays (see module notes)."""
+    if definition != "naive" or not math.isfinite(fp):
+        return fp, ()
+    return min(fp * STAY_UPLIFT[min(max(level, 1), 5) - 1], STAY_CAP), ("FP_NAIVE_UPLIFT",)
 
 
 # --------------------------------------------------------------------------- special functions
@@ -187,6 +212,7 @@ class FillEstimate:
     scale: float = 1.0
     hazard: float = 0.0
     d_px: float = 0.0
+    knots: dict[str, float] | None = None  # surface model: outputs at the posting, for sampling
 
     def as_json(self) -> dict[str, object]:
         out: dict[str, object] = {
@@ -328,8 +354,10 @@ class EmpiricalFillModel(_Base):
         p60 = float(self.fi.fp[p.i, p.j, sk, lv]) if self.fi is not None else float("nan")
         if not math.isfinite(p60):
             p60, flags = PRIOR_P60[lv], ("NO_BMLL_FILL_DATA",)
-        elif self.fi is not None and not self.fi.day_ok[p.i, p.j]:
-            flags = ("FILL_DATA_CARRIED",)
+        else:
+            p60, flags = stay_p60(p60, lv + 1, self.params.fp_definition)
+            if self.fi is not None and not self.fi.day_ok[p.i, p.j]:
+                flags = (*flags, "FILL_DATA_CARRIED")
         p60 = min(max(p60, 1e-6), 1 - 1e-6)
         h = -math.log(1 - p60) / BMLL_HORIZON_S * self.rate_ratio(p.i, p.j, sk, p.second)
         pf = 1 - math.exp(-h * p.horizon_s)
@@ -380,7 +408,8 @@ class QueueFillModel(_Base):
                 out["s_bar"] = ev / ec
         if math.isfinite(iv) and math.isfinite(ic) and ic > 0 and iv > 0:
             out["q_ins"] = iv / ic
-        out["p60"] = float(fi.fp[i, j, sk, level - 1])
+        out["p60_bmll"] = float(fi.fp[i, j, sk, level - 1])
+        out["p60"], _ = stay_p60(out["p60_bmll"], level, self.params.fp_definition)
         return out
 
     def d_px(self, i: int, j: int, level: int) -> float:
@@ -399,6 +428,8 @@ class QueueFillModel(_Base):
             return self._cal[key]
         x = self.day_inputs(i, j, sk, level)
         flags: tuple[str, ...] = ("NO_BMLL_FILL_DATA",) if x["prior"] else ()
+        if math.isfinite(x["p60"]) and self.params.fp_definition == "naive":
+            flags = (*flags, "FP_NAIVE_UPLIFT")
         target = x["p60"]
         if not self.params.calibrate or not math.isfinite(target):
             res = (1.0, 1.0, (*flags, "UNCALIBRATED") if self.params.calibrate else flags)
@@ -475,13 +506,115 @@ class QueueFillModel(_Base):
         return self.sample_queue(p, est, rng)
 
 
+# --------------------------------------------------------------------------- Phase 3: Lab-trained surface
+class SurfaceFillModel(_Base):
+    name = "surface"
+
+    def __init__(self, md: MarketData, intra: IntradayService, params: FillModelParams) -> None:
+        super().__init__(md, intra, params)
+        from simp.data.fill_surface import FillSurface
+        from simp.data.lake.store import Lake
+
+        if not params.surface:
+            raise ValueError("fill.model = surface needs fill.surface (the run's submit step resolves it)")
+        self.surface = FillSurface.load(params.surface, Lake().root)
+        self._q = QueueFillModel(md, intra, params)  # its day inputs: depth, execution rate, sizes
+        known = {
+            "side",
+            "level",
+            "half_hour",
+            "size0",
+            "size_rel",
+            "queue_ahead",
+            "queue_total",
+            "queue_minutes",
+            "spread_ticks",
+            "exec_same_60s",
+            "exec_same_hh_per_min",
+            "price",
+            "fp_naive_60s",
+        }
+        unknown = [c for c in self.surface.inputs if c not in known]
+        if unknown:
+            raise ValueError(f"fill surface {params.surface[:12]} needs inputs SIMP cannot supply: {unknown}")
+
+    def features(self, p: Posting) -> tuple[dict[str, object], tuple[str, ...]]:
+        i, j = p.i, p.j
+        sk = 0 if p.side > 0 else 1
+        level = min(max(p.level, 1), 5)
+        x = self._q.day_inputs(i, j, sk, level)
+        dr, rr = self.depth_ratio(i, j, sk, p.second), self.rate_ratio(i, j, sk, p.second)
+        depth = x["depth"] * dr
+        prev = self._q.day_inputs(i, j, sk, level - 1)["depth"] * dr if level > 1 else 0.0
+        per_min = x["lam"] * 60.0 * rr
+        ticks = self.spread_px(i, j) / TICK
+        if self.fi is not None and math.isfinite(float(self.fi.spread_ticks[i, j])):
+            ticks = max(float(self.fi.spread_ticks[i, j]), 1.0)
+        fp = x.get("p60_bmll", float("nan"))
+        flags: tuple[str, ...] = ("NO_BMLL_FILL_DATA",) if x["prior"] else ()
+        if not math.isfinite(fp):
+            fp = PRIOR_P60[level - 1] / STAY_UPLIFT[level - 1]
+        return {
+            "side": "BID" if p.side > 0 else "ASK",
+            "level": level,
+            "half_hour": min(max(int(p.second // BUCKET_S), 0), N_BUCKETS - 1),
+            "size0": p.qty,
+            "size_rel": p.qty / max(x["q_ins"], 1.0),
+            "queue_ahead": max(depth - prev, 0.0),
+            "queue_total": depth,
+            "queue_minutes": depth / max(per_min, 1.0),
+            "spread_ticks": ticks,
+            "exec_same_60s": per_min,
+            "exec_same_hh_per_min": per_min,
+            "price": self._price(i, j),
+            "fp_naive_60s": fp,
+        }, flags
+
+    def estimate(self, p: Posting) -> FillEstimate:
+        from simp.data.fill_surface import p_by
+
+        if p.dark:
+            return self.dark_estimate(p)
+        f, flags = self.features(p)
+        out, sflags = self.surface.lookup(f)
+        pf = p_by(out, "full", p.horizon_s)
+        pa = max(p_by(out, "any", p.horizon_s), pf) if any(k.startswith("p_any") for k in out) else pf
+        return FillEstimate(
+            pf,
+            pa,
+            pf + 0.5 * (pa - pf),
+            "SURFACE",
+            queue_ahead=float(f["queue_total"]),  # type: ignore[arg-type]
+            flags=(*flags, *sflags),
+            knots=out,
+        )
+
+    def sample(self, p: Posting, est: FillEstimate, rng: np.random.Generator) -> Outcome:
+        from simp.data.fill_surface import time_of
+
+        if p.dark or est.knots is None:
+            return self.sample_queue(p, est, rng)
+        u = float(rng.random())
+        if u < est.p_full:
+            return Outcome(float(p.qty), time_of(est.knots, "full", u, p.horizon_s), "SURFACE_FULL")
+        if u < est.p_any:
+            kind = "any" if any(k.startswith("p_any") for k in est.knots) else "full"
+            filled = float(max(1, math.floor(p.qty * float(rng.uniform(0.1, 0.9)))))
+            return Outcome(min(filled, p.qty), time_of(est.knots, kind, u, p.horizon_s), "SURFACE_PARTIAL")
+        return Outcome(0.0, p.horizon_s, "NONE")
+
+
 def make_fill_model(params: FillModelParams, md: MarketData, intra: IntradayService) -> FillModel | None:
     if params.model == "always":
         return None
     if params.model == "bmll_empirical":
         return EmpiricalFillModel(md, intra, params)
+    if params.model == "surface":
+        return SurfaceFillModel(md, intra, params)
     return QueueFillModel(md, intra, params)
 
 
 def model_label(params: FillModelParams) -> str:
+    if params.model == "surface" and params.surface:
+        return f"surface@{params.surface[:12]}"
     return f"{params.model}@{VERSION}"

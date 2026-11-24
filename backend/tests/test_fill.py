@@ -16,11 +16,13 @@ from simp.analytics.tca import build_tca
 from simp.config.run_config import FillModelParams, RunConfig
 from simp.execution.fill_prob import (
     BMLL_HORIZON_S,
+    STAY_UPLIFT,
     EmpiricalFillModel,
     Posting,
     QueueFillModel,
     gamma_q,
     queue_probs,
+    stay_p60,
     trade_through_prob,
 )
 from simp.execution.intraday import IntradayService, ts_at
@@ -83,7 +85,7 @@ def test_queue_calibration_recovers_known_theta(md) -> None:  # type: ignore[no-
     theta = 0.8
     target = queue_probs(x["lam"], x["s_bar"], theta * x["depth"], x["q_ins"], BMLL_HORIZON_S, 0.0)[0]
     fp = md.fill.fp.copy()
-    fp[i, j, 0, 0] = target
+    fp[i, j, 0, 0] = target / STAY_UPLIFT[0]  # BMLL publishes the naive rate; the model converts it
     md2 = dataclasses.replace(md, fill=dataclasses.replace(md.fill, fp=fp))
     got, psi, _ = QueueFillModel(md2, IntradayService(md2), p).calibration(i, j, 0, 1)
     assert got == pytest.approx(theta, rel=1e-4)
@@ -121,7 +123,16 @@ def test_empirical_model_uses_bmll_and_flags_priors(md) -> None:  # type: ignore
     p = FillModelParams(model="bmll_empirical")
     m = EmpiricalFillModel(md, IntradayService(md), p)
     e = m.estimate(Posting(i, j, -1, 300, 7200, 60, level=2))
-    assert e.source == "BMLL_FP60" and not e.flags
+    assert e.source == "BMLL_FP60" and e.flags == ("FP_NAIVE_UPLIFT",)
+    # BMLL's naive rate is converted to the rate for an order that stays; "stays" turns that off
+    raw = float(md.fill.fp[i, j, 1, 1])
+    kept = EmpiricalFillModel(
+        md, IntradayService(md), FillModelParams(model="bmll_empirical", fp_definition="stays")
+    )
+    e_st = kept.estimate(Posting(i, j, -1, 300, 7200, 60, level=2))
+    assert not e_st.flags and e.p_full > e_st.p_full
+    assert stay_p60(raw, 2, "naive")[0] == pytest.approx(min(raw * STAY_UPLIFT[1], 0.98))
+    assert stay_p60(0.5, 1, "naive")[0] == 0.98 and stay_p60(0.5, 1, "stays")[0] == 0.5
     assert m.estimate(Posting(i, j, -1, 300, 7200, 300, level=2)).p_full > e.p_full
     none = EmpiricalFillModel(dataclasses.replace(md, fill=None), IntradayService(md), p)
     assert "NO_BMLL_FILL_DATA" in none.estimate(Posting(i, j, -1, 300, 7200, 60)).flags
@@ -260,3 +271,117 @@ def test_fill_daily_reads_percentages(md) -> None:  # type: ignore[no-untyped-de
     out = _percent_to_unit(df, ["fp_bid1"])
     assert out["fp_bid1"].to_list() == pytest.approx([0.2, 0.4, 0.95])
     assert _percent_to_unit(out, ["fp_bid1"])["fp_bid1"].to_list() == pytest.approx([0.2, 0.4, 0.95])
+
+
+# --------------------------------------------------------------------------- Phase 3: Lab-trained surface
+def _toy_surface(tmp_path):  # type: ignore[no-untyped-def]
+    import itertools
+    import json as _json
+    import zipfile
+
+    grid = dict(
+        side=["BID", "ASK"],
+        level=[1, 2, 3, 4, 5],
+        size0=[100, 1000],
+        queue_ahead=[0, 1000, 10000],
+        spread_ticks=[1, 5],
+        exec_same_60s=[100, 10000],
+        half_hour=list(range(13)),
+        price=[20, 400],
+    )
+    rows = []
+    for v in itertools.product(*grid.values()):
+        r = dict(zip(grid, v, strict=True))
+        base = 0.8 / r["level"] / (1 + r["queue_ahead"] / 1000) * (1 + 0.5 * (r["exec_same_60s"] > 1000))
+        for t, mult in ((1, 0.2), (10, 0.5), (60, 0.8), (300, 1.0)):
+            r[f"p_full_{t}s"] = min(base * mult, 0.97)
+            r[f"p_any_{t}s"] = min(base * mult * 1.2, 0.99)
+        rows.append(r)
+    pq_path = tmp_path / "fill_surface_v1.parquet"
+    pl.DataFrame(rows).write_parquet(pq_path)
+    zp = tmp_path / "simp_fill_model.zip"
+    with zipfile.ZipFile(zp, "w") as z:
+        z.write(pq_path, "fill_surface_v1.parquet")
+        z.writestr("model_card.json", _json.dumps({"name": "toy"}))
+    return zp, rows
+
+
+def test_surface_registry_and_lookup(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from simp.data.fill_surface import FillSurface, latest, p_by, register, registered, time_of
+
+    zp, rows = _toy_surface(tmp_path)
+    root = tmp_path / "lake"
+    sha = register(zp, root)
+    assert latest(root) == sha and register(zp, root) == sha  # content-addressed
+    assert registered(root)[-1]["model_card"]["name"] == "toy"
+    s = FillSurface.load(sha, root)
+    r = next(
+        x
+        for x in rows
+        if x["side"] == "BID"
+        and x["level"] == 2
+        and x["queue_ahead"] == 1000
+        and x["size0"] == 100
+        and x["spread_ticks"] == 1
+        and x["exec_same_60s"] == 100
+        and x["half_hour"] == 3
+        and x["price"] == 20
+    )
+    out, flags = s.lookup({k: r[k] for k in s.inputs})
+    assert out["p_full_60s"] == pytest.approx(r["p_full_60s"]) and not flags
+    mid, _ = s.lookup({**{k: r[k] for k in s.inputs}, "queue_ahead": 300})  # between 0 and 1000 (log1p axis)
+    lo = s.lookup({**{k: r[k] for k in s.inputs}, "queue_ahead": 0})[0]["p_full_60s"]
+    assert r["p_full_60s"] < mid["p_full_60s"] < lo
+    _, fl = s.lookup({**{k: r[k] for k in s.inputs}, "queue_ahead": 1e6, "level": 7})
+    assert "SURFACE_QUEUE_AHEAD_CLAMPED" in fl and "SURFACE_LEVEL_NEAREST" in fl
+    for t in (1, 10, 60, 300):
+        assert p_by(out, "full", t) == pytest.approx(out[f"p_full_{t}s"], abs=1e-9)
+    assert p_by(out, "full", 30) < p_by(out, "full", 60) < p_by(out, "full", 600)
+    u = p_by(out, "full", 42.0)
+    assert time_of(out, "full", u, 300) == pytest.approx(42.0, abs=1e-3)
+
+
+def test_surface_model_run_and_pinning(md, make_cfg, tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from simp.data.fill_surface import register
+    from simp.data.lake.store import Lake
+    from simp.errors import DataMissingError
+    from simp.runs.orchestrator import resolve_fill_surface
+
+    root = tmp_path / "lake2"
+    monkeypatch.setattr(Lake, "__init__", lambda self, root_=None: setattr(self, "root", root))
+    cfg = make_cfg(execution_model="T1", fill={"model": "surface"})
+    with pytest.raises(DataMissingError, match="no fill surface"):
+        resolve_fill_surface(cfg)
+    sha = register(_toy_surface(tmp_path)[0], root)
+    pinned = resolve_fill_surface(cfg)
+    assert pinned.fill.surface == sha and pinned.config_hash() != cfg.config_hash()
+    out = Engine(pinned, md, "01TESTSURF").run()
+    posted = [c for c in out.children if c.fill_estimate and c.fill_estimate.get("postings")]
+    assert posted and {c.fill_estimate["model"] for c in posted} == {f"surface@{sha[:12]}"}
+    lit = [c for c in posted if not c.fill_estimate.get("dark")]
+    assert lit and {c.fill_estimate["source"] for c in lit} == {"SURFACE"}
+    assert all(0 <= c.fill_estimate["p_full"] <= 1 for c in posted)
+
+
+def test_validation_registry(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import zipfile
+
+    from simp.data.fill_surface import latest_validation, register_validation
+
+    zp = tmp_path / "simp_fill_validation.zip"
+    with zipfile.ZipFile(zp, "w") as z:
+        z.writestr(
+            "summary.csv",
+            "predictor,tau_s,probes,simulated_rate,predicted_mean,bias,ece,brier\n"
+            "phase1,60,100,0.30,0.32,0.02,0.03,0.2\nkm,60,100,0.30,0.40,0.10,0.10,0.25\n",
+        )
+        z.writestr("calibration.csv", "predictor,tau_s,bin,n,predicted,simulated\nphase1,60,a,50,0.2,0.25\n")
+        z.writestr(
+            "validation_summary.json", '{"verdict": {"best_60s": "phase1"}, "probes": 100, "ticker_days": 2}'
+        )
+    root = tmp_path / "lake"
+    assert latest_validation(root) is None
+    sha = register_validation(zp, root)
+    v = latest_validation(root)
+    assert v is not None and v["sha256"] == sha and len(v["summary"]) == 2
+    assert v["verdict"]["verdict"]["best_60s"] == "phase1" and v["calibration"][0]["simulated"] == 0.25

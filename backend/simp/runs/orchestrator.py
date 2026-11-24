@@ -145,6 +145,8 @@ def submit(cfg: RunConfig, user: str = "cli", *, enqueue: bool = True) -> str:
     if cfg.data_snapshot is None:
         cfg = cfg.model_copy(update={"data_snapshot": latest_snapshot()})
     Lake().snapshot(cfg.data_snapshot or "")  # raises if missing
+    cfg = resolve_fill_surface(cfg)
+    cfg = resolve_book_files(cfg)
     h = cfg.config_hash()
     run_id = run_id_for(h, f"{time.time_ns()}:{user}")
     with get_engine().begin() as c:
@@ -153,7 +155,9 @@ def submit(cfg: RunConfig, user: str = "cli", *, enqueue: bool = True) -> str:
                 S.fund.insert().values(
                     fund_id=cfg.fund_id,
                     name=cfg.name,
-                    strategy_type="SYNTHETIC" if cfg.strategy == "synthetic_generator" else "INDEX",
+                    strategy_type={"synthetic_generator": "SYNTHETIC", "index_replication": "INDEX"}.get(
+                        cfg.strategy, "ACTIVE"
+                    ),
                     base_ccy="USD",
                     benchmark_id=cfg.benchmark,
                     inception_date=cfg.window.bootstrap,
@@ -183,6 +187,50 @@ def submit(cfg: RunConfig, user: str = "cli", *, enqueue: bool = True) -> str:
     if enqueue:
         dispatch(run_id)
     return run_id
+
+
+def resolve_fill_surface(cfg: RunConfig) -> RunConfig:
+    """Pin the surface a ``fill.model = surface`` run uses (the latest registered one unless given)."""
+    if cfg.fill.model != "surface":
+        return cfg
+    from simp.data.fill_surface import FillSurface, latest
+
+    root = Lake().root
+    sha = cfg.fill.surface or latest(root)
+    if sha is None:
+        raise DataMissingError(
+            "fill.model = surface but no fill surface is registered: "
+            "`simp data register-fill-surface <simp_fill_model.zip>` (research/fill_model, notebook 03)"
+        )
+    FillSurface.load(sha, root)  # raises if missing or changed
+    return cfg.model_copy(update={"fill": cfg.fill.model_copy(update={"surface": sha})})
+
+
+def resolve_book_files(cfg: RunConfig) -> RunConfig:
+    """Pin each file book's model-portfolio CSV by sha256 (the engine refuses a changed file)."""
+    if not any(b.source == "file" for b in cfg.books):
+        return cfg
+    from simp.strategies.books.active_book import file_sha256, resolve_book_file
+
+    books = []
+    for b in cfg.books:
+        if b.source == "file":
+            if not resolve_book_file(str(b.file)).exists():
+                raise DataMissingError(f"book {b.book_id}: model-portfolio file {b.file} not found")
+            b = b.model_copy(update={"file_sha256": b.file_sha256 or file_sha256(str(b.file))})
+        books.append(b)
+    return cfg.model_copy(update={"books": books})
+
+
+def paper_run(cfg: RunConfig, md: Any, run_id: str, reviews: Any, policy: DeskPolicy) -> EngineOutput | None:
+    """The costless paper portfolio for the same PM decisions (analytics only)."""
+    if not cfg.paper or cfg.strategy == "synthetic_generator":
+        return None
+    from simp.config.run_config import FillModelParams
+    from simp.domain.enums import ExecutionModel
+
+    pcfg = cfg.model_copy(update={"execution_model": ExecutionModel.T0, "fill": FillModelParams()})
+    return Engine(pcfg, md, run_id, ca_reviews=reviews, policy=policy, paper=True).run()
 
 
 def dispatch(run_id: str) -> None:
@@ -264,6 +312,9 @@ def execute(run_id: str) -> str:
                 f"{coverage['unmapped_member_weight']:.4%} of index weight unmapped"
             },
         )
+        if cfg.fill.model == "surface" and cfg.fill.surface:
+            hashes |= {"fill_surface": cfg.fill.surface}
+            _set(run_id, data_snapshot_hashes=hashes)
         if cfg.fill.model != "always":
             fi = md.fill
             msg = (
@@ -299,10 +350,17 @@ def execute(run_id: str) -> str:
         _set(run_id, status=RunStatus.ANALYSING, stage="analyse", progress=1.0)
         emit(run_id, "stage", {"stage": "analyse", "sim_seconds": round(t_sim, 2)})
         tca_rows, rep_rows = build_tca(out, md, cfg.cost, str(cfg.timing.rule))
-        persist(run_id, out, tca_rows, rep_rows)
+        from simp.analytics.books import book_daily_rows, book_reports
+
+        paper = paper_run(cfg, md, run_id, reviews, policy)
+        persist(run_id, out, tca_rows, rep_rows, book_daily_rows(run_id, out, paper))
         audit = lineage_audit(run_id)
         nav = [asdict(r) for r in out.nav]
         summary = build_summary(cfg, out, nav, tca_rows, coverage, audit, md.data_label)
+        summary["books"] = clean_json(book_reports(cfg, md, out, paper, tca_rows))
+        if any(b.source == "file" for b in cfg.books):
+            hashes |= {f"book_file:{b.book_id}": str(b.file_sha256) for b in cfg.books if b.source == "file"}
+            _set(run_id, data_snapshot_hashes=hashes)
         summary["timing"] = {"simulate_s": round(t_sim, 2), "total_s": round(time.time() - t0, 2)}
         oh = output_hash(out)
         _set(run_id, status=RunStatus.DONE, stage="done", finished_at=_now(), summary=summary, output_hash=oh)
@@ -389,7 +447,11 @@ def delete_run(run_id: str) -> None:
 
 
 def persist(
-    run_id: str, out: EngineOutput, tca_rows: list[dict[str, Any]], rep_rows: list[dict[str, Any]]
+    run_id: str,
+    out: EngineOutput,
+    tca_rows: list[dict[str, Any]],
+    rep_rows: list[dict[str, Any]],
+    book_rows: list[dict[str, Any]] | None = None,
 ) -> None:
     eng = get_engine()
     bulk_insert(
@@ -460,6 +522,8 @@ def persist(
         "filled_qty",
         "answer_key",
         "flags",
+        "book_id",
+        "alpha_half_life_days",
     ]
     bulk_insert(eng, S.pm_order, cols, [tuple(getattr(o, c) for c in cols) for o in out.pm_orders])
     bulk_insert(
@@ -606,6 +670,9 @@ def persist(
             for e in out.ca_events
         ],
     )
+    if book_rows:
+        cols = list(book_rows[0].keys())
+        bulk_insert(eng, S.book_daily, cols, [tuple(r[c] for c in cols) for r in book_rows])
     if tca_rows:
         cols = list(tca_rows[0].keys())
         bulk_insert(eng, S.tca_order, cols, [tuple(r[c] for c in cols) for r in tca_rows])
@@ -669,7 +736,7 @@ def build_summary(
 
     fr = (
         fund_report(nav, cfg.window.start, cfg.benchmark)
-        if cfg.strategy == "index_replication"
+        if cfg.strategy != "synthetic_generator"
         else {"available": False}
     )
     tca = pl.DataFrame(tca_rows, infer_schema_length=None) if tca_rows else pl.DataFrame()
@@ -809,6 +876,11 @@ def sensitivity_steps(kind: str) -> list[tuple[str, dict[str, Any]]]:
             ("queue model calibrated to BMLL", {"fill": {"model": "queue"}}),
             ("queue model, unfilled quantity expires", {"fill": {"model": "queue", "unfilled": "expire"}}),
             ("queue model, posted one level behind", {"fill": {"model": "queue", "level": 2}}),
+            *(
+                [("Lab-trained surface (Phase 3)", {"fill": {"model": "surface"}})]
+                if _has_fill_surface()
+                else []
+            ),
         ]
     if kind == "flow_regime":
         return [
@@ -820,6 +892,12 @@ def sensitivity_steps(kind: str) -> list[tuple[str, dict[str, Any]]]:
             for b in (10, 50)
         ]
     raise ValueError(f"unknown sensitivity {kind}")
+
+
+def _has_fill_surface() -> bool:
+    from simp.data.fill_surface import latest
+
+    return latest(Lake().root) is not None
 
 
 def submit_study(kind: str, base: RunConfig, user: str, name: str | None = None) -> tuple[str, list[str]]:

@@ -197,7 +197,11 @@ uv run simp data pull --source live --reuse-crsp --start 2022-03-01 --end 2026-0
 
 The puller prints any metric the account doesn't have. The model then uses its prior for that
 input and flags the affected postings. `book_30m` is about 13 times the size of the daily pull.
-Skip `--fill-30m` to start with: without it, the time of day follows SIMP's volume curve. The 30M
+Skip `--fill-30m` to start with: without it, the time of day follows SIMP's volume curve. BMLL keeps
+30-minute history from 2025-01-01 only, so the puller starts `book_30m` there whatever `--start` says;
+earlier days use the volume curve. (BMLL also marks intraday metrics as deprecated.) It also pulls the 30-minute
+midpoints (`Open/High/Low/Close|Midpoint`) and `Spread|RelTWA` for the TCA regression features
+([tca-regression.md](tca-regression.md)). The 30M
 timestamps are mapped to buckets 0–12 (09:30 New York = 0). If BMLL stamps bucket ends, the puller
 detects it and shifts them. A snapshot built without fill data still runs fill models, on priors,
 and every posting is flagged `NO_BMLL_FILL_DATA`.
