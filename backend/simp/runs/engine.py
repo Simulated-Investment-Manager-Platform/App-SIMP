@@ -121,7 +121,15 @@ class Engine:
         self.policy = policy or load_policy(cfg.desk_policy)
         self.intra = IntradayService(md)
         self.executor = Executor(
-            md, self.intra, cfg.execution_model, cfg.cost, self.ids, run_id, cfg.seed, fill=cfg.fill
+            md,
+            self.intra,
+            cfg.execution_model,
+            cfg.cost,
+            self.ids,
+            run_id,
+            cfg.seed,
+            fill=cfg.fill,
+            broker_quality=cfg.broker_quality == "profiles",
         )
         self.fund_type = {
             "synthetic_generator": FundType.SYNTHETIC,

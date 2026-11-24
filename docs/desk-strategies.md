@@ -76,6 +76,44 @@ large caps. On the synthetic test world they quote 6–17 bps. Calibrate them to
 presenting results. The program is priced with its first leg's params, so keep them identical across
 rules that send to the same broker.
 
+## Brokers
+
+By default (`broker_quality: uniform`) every broker executes alike and brokers differ only in
+commission (BRK_A 1.5 bps, BRK_B 1.0, BRK_C 0 + a 2 bps portfolio fee, BRK_D 3.0, BRK_E 1.0). That
+is how every earlier run worked, and it remains the default so old configs replay unchanged. With
+`broker_quality: profiles` (step 5 of the wizard; the PM-book presets use it), each broker also
+scales how its orders execute (`BROKER_QUALITY` in `backend/simp/desk/reference.py`):
+
+| Broker | Impact, small orders | Impact, ≥ 1% ADV | Spread paid | Auction impact | Passive share | Dark routing | The trade-off |
+|---|---|---|---|---|---|---|---|
+| BRK_A algorithmic | 0.85 | 0.95 | 0.90 | 1.00 | 55% | 1.2× | best on small orders, mid commission |
+| BRK_B close specialist | 1.20 | 1.25 | 1.00 | 0.85 | 40% | 0.8× | good in the auction, weak intraday |
+| BRK_C portfolio trading | 1.10 | 1.15 | 1.00 | 1.00 | 45% | 1.0× | for programs, not single names |
+| BRK_D high touch | 1.15 | 0.70 | 0.80 | 1.00 | 50% | 1.8× | expensive on small orders, finds blocks for large ones |
+| BRK_E algorithmic, low cost | 1.10 | 1.30 | 1.10 | 1.00 | 35% | 0.8× | cheapest commission, most impact |
+
+Where each factor acts:
+* **Impact** scales T1's square-root impact term, in plain and fill-model runs. T2 has no impact
+  term, so the impact factors don't act there.
+* **Spread paid** scales the half spread a crossing slice pays: IS and high touch in T1, cleanup
+  crosses with a fill model, and aggressive T2 slices.
+* **Auction impact** scales MOC and LOC impact.
+* **Passive share** replaces the 45% default (or `fill.passive_share`).
+* **Dark routing** scales the name's dark-pool share when slices are routed.
+
+Each fill's `ref_snapshot` records the broker factors it used.
+
+**These numbers are placeholders.** They give the desk real choices, but they are not calibrated.
+Replace them with figures from real broker TCA (or the [TCA regression](tca-regression.md)) before
+comparing brokers in a presentation.
+
+**Broker comparisons are noisy.** In the synthetic test world, the default policy splits VWAP orders
+70/30 between BRK_A and BRK_E at random. Even with `uniform` brokers, where execution is identical,
+BRK_E's orders measured 21.4 bps of execution cost against BRK_A's 14.7 over 6.5 months. That gap
+is market noise, because arrival-to-fill cost is dominated by price moves. The profiles moved the
+two by the intended 1–1.5 bps. To compare brokers, use many orders, compare like with like (size,
+time of day), or compare the modelled `impact_bps` on fills rather than raw slippage.
+
 ## Bundled policies
 
 | Policy | What it changes against `default` |

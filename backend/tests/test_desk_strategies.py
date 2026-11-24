@@ -216,3 +216,80 @@ def test_risk_bid_run_fills_at_close_and_charges_the_quote(md, bid_run) -> None:
             t.commission_bps, abs=1e-3
         )
     assert all(t.status == "FILLED" for t in bids)
+
+
+# --------------------------------------------------------------------------- broker quality
+def test_uniform_brokers_keep_old_configs() -> None:
+    from simp.config.run_config import RunConfig
+
+    assert "broker_quality" not in RunConfig().canonical_json()
+    assert '"broker_quality":"profiles"' in RunConfig(broker_quality="profiles").canonical_json()
+
+
+def _ex_q(md, model: str = "T1", profiles: bool = True) -> Executor:  # type: ignore[no-untyped-def]
+    return Executor(
+        md,
+        IntradayService(md),
+        model,
+        CostModelParams(),
+        IdFactory("01BQ"),
+        "01BQ",
+        1,
+        broker_quality=profiles,  # type: ignore[arg-type]
+    )
+
+
+def test_broker_profiles_scale_impact_by_size(md) -> None:  # type: ignore[no-untyped-def]
+    from simp.desk.reference import BROKER_QUALITY
+
+    i, j = _cell(md)
+    adv = float(md.adv20[i, j])
+    win = (time(9, 30), time(15, 50))
+
+    def impact(broker: str, qty: float, profiles: bool) -> float:
+        o = _order(md, i, j, "ALGO_VWAP", qty, win, tid="Q" + broker[-1] + str(int(profiles)) + str(int(qty)))
+        o.broker_id = broker
+        f = _ex_q(md, profiles=profiles).execute(i, [o]).fills[0]
+        return float(f.ref_snapshot["impact_bps"])
+
+    small, large = math.floor(0.002 * adv), math.floor(0.05 * adv)
+    base_s, base_l = impact("BRK_A", small, False), impact("BRK_A", large, False)
+    for b in ("BRK_A", "BRK_D", "BRK_E"):
+        q = BROKER_QUALITY[b]
+        assert impact(b, small, True) == pytest.approx(base_s * q.impact_small, rel=1e-3)
+        assert impact(b, large, True) == pytest.approx(base_l * q.impact_large, rel=1e-3)
+    assert impact("BRK_D", large, True) < impact("BRK_A", large, True)  # high touch wins on blocks
+    assert impact("BRK_A", small, True) < impact("BRK_D", small, True)  # algos win on small orders
+
+
+def test_broker_profiles_change_passive_and_dark_routing(md) -> None:  # type: ignore[no-untyped-def]
+    i, j = _cell(md)
+    q = math.floor(0.03 * float(md.adv20[i, j]))
+    shares: dict[str, tuple[float, float]] = {}
+    for b in ("BRK_A", "BRK_E", "BRK_D"):
+        orders = []
+        for k in range(40):
+            o = _order(md, i, j, "ALGO_VWAP", q, (time(9, 30), time(15, 50)), tid=f"R{b[-1]}{k:02d}")
+            o.broker_id = b
+            orders.append(o)
+        fills = _ex_q(md).execute(i, orders).fills
+        lit = [f for f in fills if f.liquidity != "MIDPOINT"]
+        shares[b] = (
+            sum(f.liquidity == "ADD" for f in lit) / len(lit),
+            sum(f.liquidity == "MIDPOINT" for f in fills) / len(fills),
+        )
+    assert shares["BRK_A"][0] > shares["BRK_E"][0] + 0.1  # 55% vs 35% passive
+    assert shares["BRK_D"][1] > shares["BRK_E"][1]  # high touch routes more to dark pools
+
+
+def test_close_specialist_pays_less_auction_impact(md) -> None:  # type: ignore[no-untyped-def]
+    i, j = _cell(md)
+    win = (time(15, 45), time(16, 0))
+    px = {}
+    for profiles in (False, True):
+        o = _order(md, i, j, "MOC", math.floor(0.02 * float(md.adv20[i, j])), win, tid=f"MOC{int(profiles)}")
+        o.broker_id = "BRK_B"
+        f = _ex_q(md, profiles=profiles).execute(i, [o]).fills[0]
+        px[profiles] = (f.price, f.ref_snapshot["auction_price"], f.ref_snapshot["impact_bps"])
+    assert px[True][2] == pytest.approx(px[False][2] * 0.85, rel=1e-6)
+    assert px[True][0] <= px[False][0]  # a buy: smaller impact, lower price

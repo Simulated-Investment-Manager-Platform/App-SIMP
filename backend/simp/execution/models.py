@@ -20,6 +20,12 @@ costs more than VWAP where the curve is thin; POV trades ``pov_rate`` of the day
 volume from the window start and finishes when the order is done, or leaves the rest unfilled at
 the window end. RISK_BID fills the whole order at the close off-exchange (venue OTC); its premium,
 quoted by the desk before the close (simp/execution/risk_bid.py), is the commission.
+
+Broker quality (``broker_quality = "profiles"``, simp/desk/reference.py BROKER_QUALITY): each broker
+scales the modelled impact (separately for orders under and over 1% of ADV), the half spread its
+slices pay when they cross, the closing-auction impact, its share of passive postings and its
+dark-pool routing. With ``uniform`` (the default) every broker executes alike and only commission
+differs, as in every run before profiles existed.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ import numpy as np
 
 from simp.config.run_config import CostModelParams, FillModelParams
 from simp.data.market import VENUES, MarketData
+from simp.desk.reference import BROKER_QUALITY, LARGE_ORDER_PCT_ADV, NEUTRAL, BrokerQuality
 from simp.desk.reference import VENUES as VENUE_REF
 from simp.domain.enums import (
     ChildStatus,
@@ -91,8 +98,10 @@ class Executor:
         run_id: str,
         seed: int,
         fill: FillModelParams | None = None,
+        broker_quality: bool = False,
     ) -> None:
         self.md, self.intra, self.model, self.cost, self.ids = md, intraday, model, cost, ids
+        self.broker_quality = broker_quality
         self.run_id, self.seed = run_id, seed
         self.fillp = fill or FillModelParams()
         self.fill_model: FillModel | None = (
@@ -128,6 +137,27 @@ class Executor:
     def _adv(self, i: int, j: int) -> float:
         a = float(self.md.adv20[i, j])
         return a if math.isfinite(a) and a > 0 else float(np.nan_to_num(self.md.volume[i, j], nan=1e6))
+
+    # ------------------------------------------------------------------ broker quality
+    def _q(self, o: TraderOrder) -> BrokerQuality:
+        return BROKER_QUALITY.get(o.broker_id, NEUTRAL) if self.broker_quality else NEUTRAL
+
+    def _impact_mult(self, o: TraderOrder, q: BrokerQuality, i: int, j: int) -> float:
+        if q is NEUTRAL:
+            return 1.0
+        return q.impact_large if o.quantity >= LARGE_ORDER_PCT_ADV * self._adv(i, j) else q.impact_small
+
+    def _venue_p(self, q: BrokerQuality, j: int) -> np.ndarray:
+        p: np.ndarray = self.md.venue_share[j]
+        if q.dark_mult == 1.0:
+            return p
+        p = p.copy()
+        p[VENUES.index("DARK")] *= q.dark_mult
+        out: np.ndarray = p / p.sum()
+        return out
+
+    def _broker_ref(self, q: BrokerQuality, mult: float) -> dict[str, object]:
+        return {} if q is NEUTRAL else {"broker_impact_mult": mult, "broker_spread_mult": q.spread_mult}
 
     def _child(
         self,
@@ -371,6 +401,9 @@ class Executor:
         s = side_sign(o.side)
         same = (md.imbalance[i, j] > 0 and s > 0) or (md.imbalance[i, j] < 0 and s < 0)
         dp = auction_impact_bps(q_agg, v_auc, self._sigma(i, j), bool(same), self.cost)
+        bq = self._q(o)
+        if bq.auction_mult != 1.0:
+            dp *= bq.auction_mult
         px = p_auc * (1 + s * dp / 1e4)
         limit = o.params.get("limit")
         if o.strategy == Strategy.LOC and limit is not None and s * (px - float(limit)) > 1e-9:
@@ -462,7 +495,7 @@ class Executor:
         qty = np.full(n, base)
         qty[: int(total - base * n)] += 1
         keep = qty > 0
-        venues = list(rng.choice(VENUES, n, p=self.md.venue_share[j]))
+        venues = list(rng.choice(VENUES, n, p=self._venue_p(self._q(o), j)))
         fac = self._twap_factors(minutes, a, b) if twap else np.ones(n)
         return minutes[keep], qty[keep], [v for v, k in zip(venues, keep, strict=True) if k], fac[keep]
 
@@ -479,10 +512,17 @@ class Executor:
         md = self.md
         s = side_sign(o.side)
         sig, adv, spr = self._sigma(i, j), self._adv(i, j), float(md.spread_bps[i, j])
-        if o.strategy in (Strategy.ALGO_IS, Strategy.HIGH_TOUCH):
+        bq = self._q(o)
+        mult = self._impact_mult(o, bq, i, j)
+        if bq is not NEUTRAL:  # broker profiles scale the impact and the half spread separately
+            imp = mult * participation_impact_bps(o.quantity, adv, sig, self.cost)
+            if o.strategy in (Strategy.ALGO_IS, Strategy.HIGH_TOUCH):
+                imp += 0.5 * spr * bq.spread_mult
+        elif o.strategy in (Strategy.ALGO_IS, Strategy.HIGH_TOUCH):
             imp = arrival_is_bps(o.quantity, adv, sig, spr, self.cost)
         else:
             imp = participation_impact_bps(o.quantity, adv, sig, self.cost)
+        passive_share = 0.45 if bq.passive_share is None else bq.passive_share
         minutes, qty, venues, facs = self._slices(o, i, j, rng)
         children, fills = [], []
         base_imp = imp
@@ -491,7 +531,7 @@ class Executor:
             liq = (
                 Liquidity.MIDPOINT
                 if v == "DARK"
-                else (Liquidity.ADD if rng.random() < 0.45 else Liquidity.REMOVE)
+                else (Liquidity.ADD if rng.random() < passive_share else Liquidity.REMOVE)
             )
             otype = OrderType.MIDPOINT_PEG if v == "DARK" else OrderType.LIMIT
             ref = self._ref(i, j, float(m))
@@ -510,7 +550,12 @@ class Executor:
                     str(liq),
                     str(MarketState.CONTINUOUS_TRADING),
                     f"T1_{o.strategy}",
-                    {**ref, "impact_bps": round(imp, 4), **self._algo_ref(o, fac)},
+                    {
+                        **ref,
+                        "impact_bps": round(imp, 4),
+                        **self._algo_ref(o, fac),
+                        **self._broker_ref(bq, mult),
+                    },
                 )
             )
         return children, fills
@@ -525,7 +570,12 @@ class Executor:
         md, fm, fp = self.md, self.fill_model, self.fillp
         assert fm is not None  # noqa: S101 - type narrowing only
         s = side_sign(o.side)
+        bq = self._q(o)
+        mult = self._impact_mult(o, bq, i, j)
         base_imp = participation_impact_bps(o.quantity, self._adv(i, j), self._sigma(i, j), self.cost)
+        if bq is not NEUTRAL:
+            base_imp *= mult
+        passive_share = fp.passive_share if bq.passive_share is None else bq.passive_share
         imp = base_imp
         minutes, qty, venues, facs = self._slices(o, i, j, rng)
         end_m = min(minutes_from_open(self.intra.local(o.end_ts).time()), 389.99)
@@ -541,7 +591,7 @@ class Executor:
         def cross(venue: str, q: float, minute: float, extra: dict[str, object]) -> ChildOrder:
             extra = {**algo, **extra}
             ref, mid, half = quote(minute)
-            px = mid + s * half
+            px = mid + s * half * bq.spread_mult
             ch = self._child(
                 o, venue, str(OrderType.LIMIT), q, minute - 0.01, str(Tif.IOC), round(px * (1 + s * 0.002), 2)
             )
@@ -564,9 +614,9 @@ class Executor:
         for m_, q_, v, fac in zip(minutes, qty, venues, facs, strict=True):
             m, q = float(m_), float(q_)
             imp = base_imp * float(fac)
-            algo = self._algo_ref(o, fac)
+            algo = {**self._algo_ref(o, fac), **self._broker_ref(bq, mult)}
             dark = v == "DARK"
-            passive = dark or rng.random() < fp.passive_share  # same draw as the ADD flip of _t1_continuous
+            passive = dark or rng.random() < passive_share  # same draw as the ADD flip of _t1_continuous
             tau = min(fp.horizon_s, (end_m - m) * 60.0)
             if not passive or tau <= 0:
                 cross(md.primary[j] if dark else v, q, m, {})
@@ -647,6 +697,7 @@ class Executor:
     ) -> tuple[list[ChildOrder], list[Fill]]:
         md = self.md
         s = side_sign(o.side)
+        bq = self._q(o)
         curve = self.intra.minute_curve()
         cont = max(float(np.nan_to_num(md.volume[i, j])) - float(md.auc_vol[i, j]), 0.0)
         a = int(max(0, minutes_from_open(self.intra.local(o.start_ts).time())))
@@ -676,7 +727,7 @@ class Executor:
             want = math.floor(target[k] - done)
             q = float(min(max(want, 0), cap, o.quantity - done))
             if (m - a) % 5 == 0 or bucket is None:
-                v = str(rng.choice(VENUES, p=md.venue_share[j]))
+                v = str(rng.choice(VENUES, p=self._venue_p(bq, j)))
                 bucket = self._child(
                     o,
                     v,
@@ -696,7 +747,7 @@ class Executor:
                 # crossed); a missed posting is caught up aggressively
                 behind = (target[k] - done - q) >= 1 or want > cap or (missed > 0 and fp.unfilled == "cross")
             ref = self._ref(i, j, m + 0.5)
-            half = ref["ask"] - ref["mid"]
+            half = (ref["ask"] - ref["mid"]) * bq.spread_mult
             liq = (
                 Liquidity.MIDPOINT
                 if bucket.venue_mic == "DARK"

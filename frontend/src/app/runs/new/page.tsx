@@ -173,6 +173,12 @@ export default function NewRun() {
             <Field label="MOC share of expected auction volume (override)" hint="blank = policy (5%); sensitivity sweeps 2–10%">
               <Input type="number" step="0.01" value={cfg.cost.moc_auction_share ?? ""} onChange={(e) => set("cost.moc_auction_share", e.target.value === "" ? null : Number(e.target.value))} />
             </Field>
+            <Field label="Broker execution quality" hint="uniform: brokers differ only in commission (every earlier run); profiles: each broker's impact, spread, auction, passive and dark-pool quality (docs/desk-strategies.md)">
+              <Select className="h-9 w-full" value={cfg.broker_quality ?? "uniform"} onChange={(e) => set("broker_quality", e.target.value)}>
+                <option value="uniform">uniform</option>
+                <option value="profiles">profiles</option>
+              </Select>
+            </Field>
           </div>
         )}
         {step === 5 && (

@@ -232,6 +232,9 @@ class RunConfig(BaseModel):
     cost: CostModelParams = CostModelParams()
     fill: FillModelParams = FillModelParams()
     desk_policy: str = "default"
+    # uniform: every broker executes alike (only commission differs); profiles: each broker's
+    # execution quality from simp/desk/reference.py (BROKER_QUALITY)
+    broker_quality: Literal["uniform", "profiles"] = "uniform"
     benchmark: Literal["CRSP_VWRETD", "SP500_TR"] = "CRSP_VWRETD"
     exclusion_policy: Literal["exclude_securities", "keep_securities"] = "exclude_securities"
     unmapped_policy: Literal["exclude", "stop"] = "exclude"
@@ -274,6 +277,8 @@ class RunConfig(BaseModel):
             data.pop("fill")
         if not self.books:  # configs from before PM books keep their hash
             data.pop("books")
+        if self.broker_quality == "uniform":  # ... and from before broker profiles
+            data.pop("broker_quality")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     def config_hash(self) -> str:
@@ -296,12 +301,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "fee_bps": 0.0,
     },
     "active_momentum": {
+        "broker_quality": "profiles",
         "name": "Momentum PM, S&P tilt at 300 bps tracking error",
         "fund_id": "ACTIVE_BOOK",
         "strategy": "active_book",
         "books": [{"book_id": "MOM", "source": "signal", "signal": "momentum"}],
     },
     "active_reversal_ls": {
+        "broker_quality": "profiles",
         "name": "Short-term reversal PM, market neutral long-short",
         "fund_id": "ACTIVE_BOOK",
         "strategy": "active_book",
@@ -319,12 +326,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         ],
     },
     "active_low_vol": {
+        "broker_quality": "profiles",
         "name": "Low-volatility PM, top quintile long-only",
         "fund_id": "ACTIVE_BOOK",
         "strategy": "active_book",
         "books": [{"book_id": "LOWVOL", "source": "signal", "signal": "low_vol", "construction": "top"}],
     },
     "active_130_30": {
+        "broker_quality": "profiles",
         "name": "Momentum 130/30",
         "fund_id": "ACTIVE_BOOK",
         "strategy": "active_book",
@@ -346,6 +355,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "books": [{"book_id": "INDEX", "source": "index", "signal": None}],
     },
     "multi_pm_platform": {
+        "broker_quality": "profiles",
         "name": "Multi-PM platform: index, momentum, reversal, low vol on one desk",
         "fund_id": "MULTI_PM",
         "strategy": "multi_book",
