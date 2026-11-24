@@ -62,11 +62,19 @@ class Strategy(StrEnum):
     MOC = "MOC"
     LOC = "LOC"
     PORTFOLIO_TRADE = "PORTFOLIO_TRADE"
+    # A broker takes the whole program as principal at the closing price for a quoted premium.
+    RISK_BID = "RISK_BID"
     # Extension: internal crossing of opposite flow and rebalance quantity (netting).
     INTERNAL_CROSS = "INTERNAL_CROSS"
 
 
-AUCTION_STRATEGIES = {Strategy.MOC, Strategy.LOC, Strategy.PORTFOLIO_TRADE, Strategy.INTERNAL_CROSS}
+AUCTION_STRATEGIES = {
+    Strategy.MOC,
+    Strategy.LOC,
+    Strategy.PORTFOLIO_TRADE,
+    Strategy.RISK_BID,
+    Strategy.INTERNAL_CROSS,
+}
 
 
 class TraderStatus(StrEnum):

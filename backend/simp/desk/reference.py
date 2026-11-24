@@ -50,6 +50,7 @@ VENUES: dict[str, Venue] = {
         Venue("MEMX", "MEMX", "LIT", False, 0.0029, -0.0022, 0.0, 0.0010),
         Venue("DARK", "Broker dark pools (ATS)", "DARK", False, 0.0010, 0.0010, 0.0, 0.0010),
         Venue("INTERNAL", "Internal cross", "INTERNAL", False, 0.0, 0.0, 0.0, 0.0),
+        Venue("OTC", "Broker principal (off-exchange, at the close)", "INTERNAL", False, 0.0, 0.0, 0.0, 0.0),
     ]
 }
 

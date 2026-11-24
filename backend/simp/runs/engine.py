@@ -47,6 +47,7 @@ from simp.domain.records import (
 from simp.errors import CashShortfallError, CorporateActionError, MissingPriceError, OrderInvariantError
 from simp.execution.intraday import IntradayService, minutes_from_open
 from simp.execution.models import Executor
+from simp.execution.risk_bid import RISK_BID_KEYS, BidName, RiskBidParams, quote_program
 from simp.rng import component_rng
 from simp.strategies.index_replication import IndexReplication
 from simp.strategies.synthetic_generator import SyntheticGenerator
@@ -367,6 +368,15 @@ class Engine:
             if strategy == Strategy.PORTFOLIO_TRADE and b.portfolio_fee_bps is not None
             else b.commission_bps
         )
+        if strategy == Strategy.LOC and params.get("limit") is None and params.get("limit_bps") is not None:
+            # a policy limit is relative: limit_bps through the price at entry (or the prior close)
+            ref = (
+                arrival if params.get("limit_ref", "arrival") == "arrival" else float(self.prior_close(i)[j])
+            )
+            if not math.isfinite(ref):
+                ref = o.decision_price
+            lim = ref * (1 + side_sign(o.side) * float(params["limit_bps"]) / 1e4)
+            params = {**params, "limit": round(lim, 2)}
         if o.answer_key is not None:
             params = {**params, "answer_key": o.answer_key}
         t = TraderOrder(
@@ -492,6 +502,7 @@ class Engine:
                 )
                 o.released_qty += leg.quantity
             o.status = "WORKING"
+        self._price_risk_bids(i, trader, programs)
         self.programs += programs.values()
         # invariant: sum(trader qty) <= PM qty (execution basis)
         per_pm: dict[str, float] = defaultdict(float)
@@ -501,6 +512,43 @@ class Engine:
             if per_pm[o.pm_order_id] > o.quantity * o.quantity_adjustment_factor + 1e-6:
                 raise OrderInvariantError(f"trader quantity overruns PM order {o.pm_order_id}", session=day)
         return trader
+
+    def _price_risk_bids(self, i: int, trader: list[TraderOrder], programs: dict[str, Program]) -> None:
+        """Quote each broker's RISK_BID program from data up to the prior close and charge the
+        premium as commission (simp/execution/risk_bid.py). The first leg's params price the program."""
+        bids = [t for t in trader if t.strategy == Strategy.RISK_BID]
+        if not bids:
+            return
+        md = self.md
+        prior = np.asarray(self.prior_close(i), dtype=float)
+        sig = md.vol_intraday[i - 1] if i > 0 else md.vol_intraday[i]
+        by_pid = {pg.program_id: pg for pg in programs.values()}
+        groups: dict[str, list[TraderOrder]] = defaultdict(list)
+        for t in bids:
+            groups[t.program_id or t.trader_order_id].append(t)
+        for pid, ts in groups.items():
+            params = RiskBidParams.model_validate(
+                {k: v for k, v in ts[0].params.items() if k in RISK_BID_KEYS}
+            )
+            names = [
+                BidName(
+                    t.trader_order_id,
+                    side_sign(t.side),
+                    t.quantity,
+                    float(prior[md.j(t.permno)]),
+                    float(md.adv20[i, md.j(t.permno)]),
+                    float(sig[md.j(t.permno)]),
+                )
+                for t in ts
+            ]
+            q = quote_program(names, params, self.cfg.cost)
+            summary = q.as_json()
+            for t in ts:
+                t.commission_bps = float(q.premium_bps)
+                name = {k: round(v, 6) for k, v in q.per_name.get(t.trader_order_id, {}).items()}
+                t.params = {**t.params, "risk_bid": {**summary, **name}}
+            if pid in by_pid:
+                by_pid[pid].fee_bps = round(float(q.premium_bps), 4)
 
     def _post_fills(self, i: int, fills: list[Fill], pm_by_id: dict[str, PmOrder]) -> float:
         md = self.md

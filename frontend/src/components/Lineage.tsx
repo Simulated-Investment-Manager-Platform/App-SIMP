@@ -130,7 +130,7 @@ export function LineageDrawer({ pmOrderId, onClose }: { pmOrderId: string | null
 
           {d.program && (
             <div className="text-xs text-ink-2">
-              <Badge>PORTFOLIO_TRADE</Badge> program {d.program.program_id} via {d.program.broker_id}: {d.program.n_orders} orders, {usd(d.program.notional)}, fee {d.program.fee_bps} bps, closing-price guarantee.
+              <Badge>{(d.trader_orders as any[]).some((t) => t.strategy === "RISK_BID") ? "RISK_BID" : "PORTFOLIO_TRADE"}</Badge> program {d.program.program_id} via {d.program.broker_id}: {d.program.n_orders} orders, {usd(d.program.notional)}, fee {d.program.fee_bps} bps, closing-price guarantee.
             </div>
           )}
 

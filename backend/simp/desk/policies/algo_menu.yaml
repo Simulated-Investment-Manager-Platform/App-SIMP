@@ -1,0 +1,46 @@
+# Desk policy that exercises the full algo menu (TWAP, POV, LOC) alongside MOC.
+# Rules are evaluated top to bottom; the first rule whose `when` matches a PM order decides it.
+# Strategy parameters (simp/desk/policy.py checks them):
+#   ALGO_POV   pov_rate: share of each interval's continuous volume (0.005-0.5); the order
+#              finishes early when done, or leaves the rest unfilled at the window end
+#   ALGO_TWAP  evenly timed slices; in thin minutes they pay more impact than VWAP slices
+#   LOC        limit_bps through limit_ref (arrival = the price when the order is entered,
+#              15:45 by default; prior_close); misses when the close is beyond the limit
+name: algo_menu
+version: 1
+desk_id: DESK_US_EQ
+expected_auction:
+  window: 20
+  statistic: median
+  event_date_multiple: prior
+auction_spill_cap: 0.25
+rules:
+  - name: flows-moc
+    when: {reason: [SUBSCRIPTION, REDEMPTION, CASH_SWEEP]}
+    then: [{strategy: MOC, broker: BRK_B}]
+  - name: corp-action-exit-twap
+    when: {reason: [CORP_ACTION]}
+    then: [{strategy: ALGO_TWAP, broker: BRK_A, window: ["09:30", "15:50"]}]
+  - name: small-basket-portfolio-trade
+    when: {instruction: TARGET_CLOSE, max_notional: 25000, basket: true}
+    then: [{strategy: PORTFOLIO_TRADE, broker: BRK_C}]
+  - name: target-close-fits-auction-loc
+    when: {instruction: TARGET_CLOSE, max_pct_expected_auction: 0.05}
+    then: [{strategy: LOC, broker: BRK_B, params: {limit_bps: 100, limit_ref: arrival}}]
+  - name: target-close-large-pov
+    when: {instruction: TARGET_CLOSE}
+    then:
+      - {strategy: MOC, broker: BRK_B, pct_expected_auction: 0.05}
+      - {strategy: ALGO_POV, broker: BRK_A, window: ["13:00", "15:50"], remainder: true, params: {pov_rate: 0.08}}
+  - name: vwap-day
+    when: {instruction: VWAP_DAY}
+    then: [{strategy: ALGO_VWAP, brokers: {BRK_A: 0.7, BRK_E: 0.3}, window: ["09:30", "15:50"]}]
+  - name: arrival-small
+    when: {instruction: ARRIVAL, max_pct_adv: 0.01}
+    then: [{strategy: ALGO_IS, broker: BRK_A, window: ["09:30", "11:30"]}]
+  - name: arrival-large-pov
+    when: {instruction: ARRIVAL}
+    then: [{strategy: ALGO_POV, broker: BRK_D, window: ["09:30", "15:50"], params: {pov_rate: 0.15}}]
+  - name: fallback
+    when: {}
+    then: [{strategy: MOC, broker: BRK_B}]

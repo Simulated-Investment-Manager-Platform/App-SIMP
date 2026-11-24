@@ -128,6 +128,7 @@ def orders(
                 "MOC": "close_price",
                 "LOC": "close_price",
                 "PORTFOLIO_TRADE": "close_price",
+                "RISK_BID": "close_price",
                 "INTERNAL_CROSS": "close_price",
                 "ALGO_IS": "arrival_price",
                 "HIGH_TOUCH": "arrival_price",

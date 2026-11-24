@@ -1,0 +1,49 @@
+# Desk policy that hands index changes and large rebalance trades to a broker risk bid.
+# RISK_BID: the broker takes the day's program as principal at the official close for one premium
+# (bps of notional), quoted before the close from ADV, volatility and how balanced the program is
+# (simp/execution/risk_bid.py). Every RISK_BID leg at one broker on one day is one program, priced
+# with the first leg's params, so keep the params the same across rules.
+#   base_bps       fixed charge                         impact_mult  share of the unwind impact passed on
+#   unwind_pov     the broker's unwind participation     risk_aversion  premium per 1 sd of program risk
+#   rho            average pairwise correlation (0 = broker hedges the market)   max_bps  cap
+name: risk_bid
+version: 1
+desk_id: DESK_US_EQ
+expected_auction:
+  window: 20
+  statistic: median
+  event_date_multiple: prior
+auction_spill_cap: 0.25
+rules:
+  - name: flows-moc
+    when: {reason: [SUBSCRIPTION, REDEMPTION, CASH_SWEEP]}
+    then: [{strategy: MOC, broker: BRK_B}]
+  - name: index-change-risk-bid
+    when: {reason: [INDEX_ADD, INDEX_DELETE]}
+    then:
+      - strategy: RISK_BID
+        broker: BRK_C
+        params: {base_bps: 2.0, impact_mult: 0.8, unwind_pov: 0.10, risk_aversion: 0.5, rho: 0.3, max_bps: 100}
+  - name: target-close-fits-auction
+    when: {instruction: TARGET_CLOSE, max_pct_expected_auction: 0.05}
+    then: [{strategy: MOC, broker: BRK_B}]
+  - name: target-close-large-risk-bid
+    when: {instruction: TARGET_CLOSE}
+    then:
+      - {strategy: MOC, broker: BRK_B, pct_expected_auction: 0.05}
+      - strategy: RISK_BID
+        broker: BRK_C
+        remainder: true
+        params: {base_bps: 2.0, impact_mult: 0.8, unwind_pov: 0.10, risk_aversion: 0.5, rho: 0.3, max_bps: 100}
+  - name: vwap-day
+    when: {instruction: VWAP_DAY}
+    then: [{strategy: ALGO_VWAP, brokers: {BRK_A: 0.7, BRK_E: 0.3}, window: ["09:30", "15:50"]}]
+  - name: arrival-small
+    when: {instruction: ARRIVAL, max_pct_adv: 0.01}
+    then: [{strategy: ALGO_IS, broker: BRK_A, window: ["09:30", "11:30"]}]
+  - name: arrival-large
+    when: {instruction: ARRIVAL}
+    then: [{strategy: HIGH_TOUCH, broker: BRK_D, window: ["09:30", "15:50"]}]
+  - name: fallback
+    when: {}
+    then: [{strategy: MOC, broker: BRK_B}]

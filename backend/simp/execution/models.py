@@ -13,6 +13,13 @@ a passive posting fills with the model's probability; the spread becomes explici
 earns the half spread, an aggressive one pays it), and an unfilled remainder crosses the spread
 when the posting's horizon ends (``unfilled: cross``) or is left to expire (``unfilled: expire``).
 LOC orders fill only when the auction price is at or inside their limit.
+
+Algo schedules (T1 and T2): VWAP follows the volume curve; TWAP spreads slices evenly in time and,
+in T1, pays a per-slice impact scaled by sqrt(its participation / the order's average), so it
+costs more than VWAP where the curve is thin; POV trades ``pov_rate`` of the day's continuous
+volume from the window start and finishes when the order is done, or leaves the rest unfilled at
+the window end. RISK_BID fills the whole order at the close off-exchange (venue OTC); its premium,
+quoted by the desk before the close (simp/execution/risk_bid.py), is the commission.
 """
 
 from __future__ import annotations
@@ -47,6 +54,7 @@ from simp.execution.intraday import IntradayService, minutes_from_open, ts_at
 from simp.rng import component_rng
 
 CLOSE = time(16, 0)
+DEFAULT_POV = 0.10
 
 
 @dataclass
@@ -210,6 +218,8 @@ class Executor:
                 c, f = self._cross(o, i, j)
             elif o.strategy == Strategy.PORTFOLIO_TRADE:
                 c, f = self._portfolio(o, i, j)
+            elif o.strategy == Strategy.RISK_BID:
+                c, f = self._risk_bid(o, i, j)
             elif o.strategy in (Strategy.MOC, Strategy.LOC):
                 c, f = self._auction(o, i, j, moc_q[(j, side_sign(o.side))])
             elif self.model == ExecutionModel.T2:
@@ -312,6 +322,32 @@ class Executor:
         f.fees_usd = 0.0
         return [ch], [f]
 
+    def _risk_bid(self, o: TraderOrder, i: int, j: int) -> tuple[list[ChildOrder], list[Fill]]:
+        """Principal fill at the close; the quoted premium is ``o.commission_bps``."""
+        ch = self._child(
+            o,
+            "OTC",
+            str(OrderType.CROSS),
+            o.quantity,
+            minutes_from_open(time(15, 45)),
+            str(Tif.AT_CLOSE),
+            None,
+        )
+        px = float(self.md.prc[i, j])
+        f = self._fill(
+            o,
+            ch,
+            390,
+            px,
+            o.quantity,
+            str(Liquidity.CROSS),
+            str(MarketState.CLOSING_AUCTION),
+            f"{self.model}_RISK_BID",
+            {"close": px, "mid": px, "risk_bid": o.params.get("risk_bid")},
+        )
+        f.fees_usd = 0.0
+        return [ch], [f]
+
     def _auction(self, o: TraderOrder, i: int, j: int, q_agg: float) -> tuple[list[ChildOrder], list[Fill]]:
         md = self.md
         venue = md.primary[j]
@@ -363,24 +399,79 @@ class Executor:
         return [ch], [f]
 
     # ------------------------------------------------------------------ continuous (T1)
+    def _pov_rate(self, o: TraderOrder) -> float:
+        return float(o.params.get("pov_rate", DEFAULT_POV))
+
+    def _continuous_volume(self, i: int, j: int) -> float:
+        md = self.md
+        cont = float(np.nan_to_num(md.volume[i, j])) - float(np.nan_to_num(md.auc_vol[i, j]))
+        return cont if cont > 0 else self._adv(i, j)
+
+    def _pov_plan(self, o: TraderOrder, i: int, j: int, a: float, b: float) -> tuple[float, float]:
+        """(end minute, executable quantity) for a POV that trades ``pov_rate`` of the day's
+        continuous volume from minute ``a``: it ends early once done, or runs to ``b`` short."""
+        rate = self._pov_rate(o)
+        curve = self.intra.minute_curve()
+        lo, hi = int(max(a, 0.0)), max(int(max(a, 0.0)) + 1, int(math.ceil(min(b, 390.0))))
+        cap = rate * self._continuous_volume(i, j) * np.cumsum(curve[lo:hi])
+        if cap[-1] >= o.quantity:
+            k = int(np.searchsorted(cap, o.quantity))
+            prev = float(cap[k - 1]) if k > 0 else 0.0
+            frac = (o.quantity - prev) / (float(cap[k]) - prev) if cap[k] > prev else 1.0
+            return min(lo + k + frac, b), o.quantity
+        return b, float(math.floor(cap[-1]))
+
+    def _twap_factors(self, minutes: np.ndarray, a: float, b: float) -> np.ndarray:
+        """sqrt(participation of each evenly timed slice / the order's average participation):
+        a TWAP slice in a thin minute takes a larger share of its volume and pays more impact."""
+        curve = self.intra.minute_curve()
+        n = len(minutes)
+        a, b = max(a, 0.0), min(b, 390.0)
+        if n == 0 or b <= a:
+            return np.ones(n)
+        edges = np.linspace(a, b, n + 1)
+        cum = np.concatenate([[0.0], np.cumsum(curve)])
+        vol = np.interp(edges, np.arange(len(cum)), cum)
+        v_k = np.diff(vol) / np.diff(edges)
+        v_bar = (vol[-1] - vol[0]) / (b - a)
+        out: np.ndarray = np.clip(np.sqrt(v_bar / np.maximum(v_k, 1e-12)), 0.5, 3.0)
+        return out
+
     def _slices(
         self, o: TraderOrder, i: int, j: int, rng: np.random.Generator
-    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
-        notional = o.quantity * float(self.md.prc[i, j])
-        n = int(np.clip(round(3 + 4 * math.log10(1 + notional / 50_000)), 3, 30))
-        n = int(min(n, max(1, o.quantity)))
-        front = 2.5 if o.strategy == Strategy.ALGO_IS else 0.0
+    ) -> tuple[np.ndarray, np.ndarray, list[str], np.ndarray]:
+        """Slice times, quantities, venues and per-slice impact factors (1 except for TWAP)."""
         t0, t1 = (
             o.start_ts.astimezone(self.intra.local(o.start_ts).tzinfo).time(),
             self.intra.local(o.end_ts).time(),
         )
-        minutes = self.intra.schedule(t0, t1, n, front)
-        base = np.floor(o.quantity / n)
+        a, b = minutes_from_open(t0), minutes_from_open(t1)
+        total = o.quantity
+        if o.strategy == Strategy.ALGO_POV:
+            b, total = self._pov_plan(o, i, j, a, b)
+        notional = total * float(self.md.prc[i, j])
+        n = int(np.clip(round(3 + 4 * math.log10(1 + notional / 50_000)), 3, 30))
+        n = int(min(n, max(1, total)))
+        front = 2.5 if o.strategy == Strategy.ALGO_IS else 0.0
+        twap = o.strategy == Strategy.ALGO_TWAP
+        if o.strategy == Strategy.ALGO_POV:
+            minutes = self.intra.schedule_minutes(a, b, n, front)
+        else:
+            minutes = self.intra.schedule(t0, t1, n, front, flat=twap)
+        base = np.floor(total / n)
         qty = np.full(n, base)
-        qty[: int(o.quantity - base * n)] += 1
+        qty[: int(total - base * n)] += 1
         keep = qty > 0
         venues = list(rng.choice(VENUES, n, p=self.md.venue_share[j]))
-        return minutes[keep], qty[keep], [v for v, k in zip(venues, keep, strict=True) if k]
+        fac = self._twap_factors(minutes, a, b) if twap else np.ones(n)
+        return minutes[keep], qty[keep], [v for v, k in zip(venues, keep, strict=True) if k], fac[keep]
+
+    def _algo_ref(self, o: TraderOrder, f: float) -> dict[str, object]:
+        if o.strategy == Strategy.ALGO_TWAP:
+            return {"twap_factor": round(float(f), 4)}
+        if o.strategy == Strategy.ALGO_POV:
+            return {"pov_rate": self._pov_rate(o)}
+        return {}
 
     def _t1_continuous(
         self, o: TraderOrder, i: int, j: int, rng: np.random.Generator
@@ -392,9 +483,11 @@ class Executor:
             imp = arrival_is_bps(o.quantity, adv, sig, spr, self.cost)
         else:
             imp = participation_impact_bps(o.quantity, adv, sig, self.cost)
-        minutes, qty, venues = self._slices(o, i, j, rng)
+        minutes, qty, venues, facs = self._slices(o, i, j, rng)
         children, fills = [], []
-        for m, q, v in zip(minutes, qty, venues, strict=True):
+        base_imp = imp
+        for m, q, v, fac in zip(minutes, qty, venues, facs, strict=True):
+            imp = base_imp * float(fac)
             liq = (
                 Liquidity.MIDPOINT
                 if v == "DARK"
@@ -417,7 +510,7 @@ class Executor:
                     str(liq),
                     str(MarketState.CONTINUOUS_TRADING),
                     f"T1_{o.strategy}",
-                    {**ref, "impact_bps": round(imp, 4)},
+                    {**ref, "impact_bps": round(imp, 4), **self._algo_ref(o, fac)},
                 )
             )
         return children, fills
@@ -432,18 +525,21 @@ class Executor:
         md, fm, fp = self.md, self.fill_model, self.fillp
         assert fm is not None  # noqa: S101 - type narrowing only
         s = side_sign(o.side)
-        imp = participation_impact_bps(o.quantity, self._adv(i, j), self._sigma(i, j), self.cost)
-        minutes, qty, venues = self._slices(o, i, j, rng)
+        base_imp = participation_impact_bps(o.quantity, self._adv(i, j), self._sigma(i, j), self.cost)
+        imp = base_imp
+        minutes, qty, venues, facs = self._slices(o, i, j, rng)
         end_m = min(minutes_from_open(self.intra.local(o.end_ts).time()), 389.99)
         model = f"T1_{o.strategy}"
         children: list[ChildOrder] = []
         fills: list[Fill] = []
+        algo: dict[str, object] = {}
 
         def quote(minute: float) -> tuple[dict[str, float], float, float]:
             ref = self._ref(i, j, minute)
             return ref, ref["mid"] * (1 + s * imp / 1e4), ref["ask"] - ref["mid"]
 
         def cross(venue: str, q: float, minute: float, extra: dict[str, object]) -> ChildOrder:
+            extra = {**algo, **extra}
             ref, mid, half = quote(minute)
             px = mid + s * half
             ch = self._child(
@@ -465,8 +561,10 @@ class Executor:
             )
             return ch
 
-        for m_, q_, v in zip(minutes, qty, venues, strict=True):
+        for m_, q_, v, fac in zip(minutes, qty, venues, facs, strict=True):
             m, q = float(m_), float(q_)
+            imp = base_imp * float(fac)
+            algo = self._algo_ref(o, fac)
             dark = v == "DARK"
             passive = dark or rng.random() < fp.passive_share  # same draw as the ADD flip of _t1_continuous
             tau = min(fp.horizon_s, (end_m - m) * 60.0)
@@ -518,6 +616,7 @@ class Executor:
                             "fill_how": got.how,
                             "rest_s": round(got.seconds, 3),
                             "limit": limit,
+                            **algo,
                         },
                     )
                 )
@@ -558,7 +657,14 @@ class Executor:
         flags = [] if real is not None or self.intra.synthetic else ["INTRADAY_FALLBACK_DAILY"]
         ivol = real if real is not None and real[a:b].sum() > 0 else cont * curve
         w = ivol[a:b] / ivol[a:b].sum() if ivol[a:b].sum() > 0 else curve[a:b] / curve[a:b].sum()
-        target = np.cumsum(o.quantity * w)
+        pov = o.strategy == Strategy.ALGO_POV
+        rate = self._pov_rate(o) if pov else 0.0
+        if o.strategy == Strategy.ALGO_TWAP:
+            w = np.full(b - a, 1.0 / max(b - a, 1))  # even in time; thin minutes fall behind and catch up
+        if pov:  # rate x each minute's volume until done; the rate replaces the interval cap
+            target = np.minimum(np.cumsum(rate * ivol[a:b]), o.quantity)
+        else:
+            target = np.cumsum(o.quantity * w)
         done = 0.0
         fm, fp = self.fill_model, self.fillp
         missed = 0.0  # fill models: quantity a passive posting missed, crossed next minute
@@ -566,7 +672,7 @@ class Executor:
         fills: list[Fill] = []
         bucket: ChildOrder | None = None
         for k, m in enumerate(range(a, b)):
-            cap = math.floor(self.cost.t2_interval_cap * ivol[m])
+            cap = math.floor((rate if pov else self.cost.t2_interval_cap) * ivol[m])
             want = math.floor(target[k] - done)
             q = float(min(max(want, 0), cap, o.quantity - done))
             if (m - a) % 5 == 0 or bucket is None:
@@ -643,7 +749,14 @@ class Executor:
                     str(liq),
                     str(MarketState.CONTINUOUS_TRADING),
                     "T2_REPLAY",
-                    {**ref, "interval_volume": float(ivol[m]), "cap": cap, "flags": flags, **extra},
+                    {
+                        **ref,
+                        "interval_volume": float(ivol[m]),
+                        "cap": cap,
+                        "flags": flags,
+                        **({"pov_rate": rate} if pov else {}),
+                        **extra,
+                    },
                 )
             )
             done += q
@@ -667,7 +780,7 @@ class Executor:
         key = o.params["answer_key"]
         s = side_sign(o.side)
         vwap = float(self.md.vwap[i, j])
-        minutes, qty, venues = self._slices(o, i, j, rng)
+        minutes, qty, venues, _ = self._slices(o, i, j, rng)
         jit = rng.normal(0, 3.0, len(qty))
         jit -= (jit * qty).sum() / qty.sum()  # slice jitter nets to zero at order level
         children, fills = [], []

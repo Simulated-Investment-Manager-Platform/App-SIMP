@@ -132,11 +132,17 @@ class IntradayService:
         w = VOLUME_CURVE[a:b]
         return float((p[j, a:b] * w).sum() / w.sum()), False
 
-    def schedule(self, t0: time, t1: time, n: int, front_load: float = 0.0) -> np.ndarray:
-        """``n`` slice times (minutes from open) following the volume curve inside [t0, t1]."""
-        a, b = max(0.0, minutes_from_open(t0)), min(float(N_MINUTES), minutes_from_open(t1))
+    def schedule(self, t0: time, t1: time, n: int, front_load: float = 0.0, flat: bool = False) -> np.ndarray:
+        """``n`` slice times (minutes from open) following the volume curve inside [t0, t1];
+        ``flat`` spaces them evenly in time instead (TWAP)."""
+        return self.schedule_minutes(minutes_from_open(t0), minutes_from_open(t1), n, front_load, flat)
+
+    def schedule_minutes(
+        self, a: float, b: float, n: int, front_load: float = 0.0, flat: bool = False
+    ) -> np.ndarray:
+        a, b = max(0.0, a), min(float(N_MINUTES), b)
         lo, hi = int(a), max(int(a) + 1, int(np.ceil(b)))
-        w = VOLUME_CURVE[lo:hi].copy()
+        w = np.ones(hi - lo) if flat else VOLUME_CURVE[lo:hi].copy()
         if front_load:
             w *= np.exp(-front_load * np.linspace(0, 1, len(w)))
         cdf = np.cumsum(w) / w.sum()

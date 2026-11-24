@@ -30,6 +30,7 @@ BENCH_OF = {
     "MOC": "close",
     "LOC": "close",
     "PORTFOLIO_TRADE": "close",
+    "RISK_BID": "close",
     "INTERNAL_CROSS": "close",
     "ALGO_VWAP": "vwap",
     "ALGO_TWAP": "vwap",

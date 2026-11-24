@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from simp.desk.reference import BROKERS
 from simp.domain.enums import Strategy
+from simp.execution.risk_bid import RISK_BID_KEYS, RiskBidParams
 
 POLICY_DIR = Path(__file__).parent / "policies"
 
@@ -51,7 +52,33 @@ class Leg(BaseModel):
             t0, t1 = (time.fromisoformat(x) for x in self.window)
             if not (time(9, 30) <= t0 < t1 <= time(16, 0)):
                 raise ValueError(f"window {self.window} must lie inside 09:30-16:00 and start before it ends")
+        _check_params(self.strategy, self.params)
         return self
+
+
+def _num(params: dict[str, Any], key: str, lo: float, hi: float, strategy: str) -> None:
+    v = params.get(key)
+    if v is None:
+        return
+    if isinstance(v, bool) or not isinstance(v, int | float) or not (lo <= float(v) <= hi):
+        raise ValueError(f"{strategy} {key} must be a number in [{lo}, {hi}], got {v!r}")
+
+
+def _check_params(strategy: Strategy, params: dict[str, Any]) -> None:
+    """Parameters the simulator reads, checked where a typo would otherwise be silently ignored."""
+    if strategy == Strategy.ALGO_POV:
+        _num(params, "pov_rate", 0.005, 0.5, strategy)
+    elif strategy == Strategy.LOC:
+        if params.get("limit") is None and params.get("limit_bps") is None:
+            raise ValueError("LOC needs limit_bps (offset from limit_ref) or an absolute limit")
+        _num(params, "limit_bps", -500.0, 2000.0, strategy)
+        if params.get("limit_ref", "arrival") not in ("arrival", "prior_close"):
+            raise ValueError("LOC limit_ref must be 'arrival' or 'prior_close'")
+    elif strategy == Strategy.RISK_BID:
+        unknown = set(params) - RISK_BID_KEYS
+        if unknown:
+            raise ValueError(f"unknown RISK_BID params {sorted(unknown)}; known: {sorted(RISK_BID_KEYS)}")
+        RiskBidParams.model_validate(params)
 
 
 class Rule(BaseModel):
@@ -144,9 +171,17 @@ def _matches(w: When, o: OrderContext) -> bool:
 def _window(leg: Leg, strategy: Strategy) -> tuple[time, time]:
     if leg.window:
         return time.fromisoformat(leg.window[0]), time.fromisoformat(leg.window[1])
-    if strategy in (Strategy.MOC, Strategy.LOC, Strategy.PORTFOLIO_TRADE):
+    if strategy in (Strategy.MOC, Strategy.LOC, Strategy.PORTFOLIO_TRADE, Strategy.RISK_BID):
         return time(15, 45), time(16, 0)
     return time(9, 30), time(15, 50)
+
+
+def _program_key(strategy: Strategy, broker: str, basket_key: str | None) -> str | None:
+    if strategy == Strategy.PORTFOLIO_TRADE:
+        return basket_key
+    if strategy == Strategy.RISK_BID:  # one principal program per broker per day
+        return f"RISK_BID:{broker}"
+    return None
 
 
 def plan_order(policy: DeskPolicy, o: OrderContext, rng: np.random.Generator) -> tuple[str, list[LegPlan]]:
@@ -175,7 +210,7 @@ def plan_order(policy: DeskPolicy, o: OrderContext, rng: np.random.Generator) ->
                     q,
                     _window(leg, leg.strategy),
                     dict(leg.params),
-                    o.basket_key if leg.strategy == Strategy.PORTFOLIO_TRADE else None,
+                    _program_key(leg.strategy, broker, o.basket_key),
                 )
             )
             left -= q
@@ -183,7 +218,14 @@ def plan_order(policy: DeskPolicy, o: OrderContext, rng: np.random.Generator) ->
         if rem is not None and left > 0:
             broker = str(rem.broker) if rem.broker else sorted(rem.brokers or {})[0]
             legs.append(
-                LegPlan(str(rem.strategy), broker, left, _window(rem, rem.strategy), dict(rem.params))
+                LegPlan(
+                    str(rem.strategy),
+                    broker,
+                    left,
+                    _window(rem, rem.strategy),
+                    dict(rem.params),
+                    _program_key(rem.strategy, broker, None),
+                )
             )
         return rule.name, legs
     raise AssertionError("unreachable: policy validation guarantees a catch-all rule")

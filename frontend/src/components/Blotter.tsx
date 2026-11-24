@@ -12,7 +12,7 @@ import { day, num, pct, px, usd } from "@/lib/format";
 import { exportTable } from "@/lib/exports";
 
 const REASONS = ["", "INITIAL", "INDEX_REBALANCE", "INDEX_ADD", "INDEX_DELETE", "SUBSCRIPTION", "REDEMPTION", "CASH_SWEEP", "CORP_ACTION", "SYNTHETIC_TEST"];
-const STRATS = ["", "MOC", "PORTFOLIO_TRADE", "ALGO_VWAP", "ALGO_IS", "HIGH_TOUCH", "INTERNAL_CROSS"];
+const STRATS = ["", "MOC", "LOC", "PORTFOLIO_TRADE", "RISK_BID", "ALGO_VWAP", "ALGO_TWAP", "ALGO_POV", "ALGO_IS", "HIGH_TOUCH", "INTERNAL_CROSS"];
 const BROKERS = ["", "BRK_A", "BRK_B", "BRK_C", "BRK_D", "BRK_E", "INTERNAL"];
 const VENUES = ["", "XNYS", "XNAS", "ARCX", "BATS", "EDGX", "IEXG", "MEMX", "DARK", "INTERNAL"];
 const BUCKETS = ["", "<=0.1%", "0.1-0.5%", "0.5-1%", "1-5%", "5-10%", ">10%"];
