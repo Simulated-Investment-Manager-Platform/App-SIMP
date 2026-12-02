@@ -5,7 +5,9 @@ pairs of that day's intraday algo orders that the cache has not seen are pulled 
 BMLL puller (``puller.py --t2-needs``, run as a subprocess in its own environment) and written to
 ``lake/bmll/tpm_cache/date=YYYY-MM-DD/part-<hash>.parquet``. A ledger records every pair asked
 for, including pairs BMLL returned nothing for, so no pair is ever fetched twice. Cached bars are
-historical and immutable; the run records the SHA-256 of every cache file it read.
+historical and immutable; the run records the SHA-256 of every cache file it read. A run reads only the
+cached bars of the (date, name) pairs its own intraday orders trade (``BarCache.want``): bars other runs
+cached, or a prefetch brought in, never change its prices.
 """
 
 from __future__ import annotations
@@ -116,6 +118,11 @@ class BarCache:
         self.ledger_path = self.base / "fetched.parquet"
         self.used: dict[str, str] = {}  # cache file -> sha256, for the run's audit record
         self._ledger: set[tuple[date, int]] | None = None
+        self.wanted: dict[date, set[int]] = {}  # the names this run's intraday orders trade each day
+
+    def want(self, d: date, permnos: Iterable[int]) -> None:
+        """The run trades these names intraday on ``d``: the loader serves their cached bars."""
+        self.wanted.setdefault(d, set()).update(int(p) for p in permnos)
 
     # ---------------------------------------------------------------- ledger
     def fetched(self) -> set[tuple[date, int]]:
@@ -184,12 +191,18 @@ class BarCache:
         )
 
     def loader(self, md: MarketData) -> Callable[[int], tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
-        """Session index -> bars from the cache, overlaid on any bars the snapshot carries."""
+        """Session index -> bars from the cache for the names this run wants that day, overlaid on any bars
+        the snapshot carries."""
         from simp.data.market import bars_from_frame
 
         def load(i: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
             d = md.sessions[i]
-            got = bars_from_frame(self.read_day(d), md.pos).get(d)
+            names = self.wanted.get(d)
+            got = (
+                bars_from_frame(self.read_day(d).filter(pl.col("permno").is_in(sorted(names))), md.pos).get(d)
+                if names
+                else None
+            )
             base = md.bars.get(i)
             if got is None or base is None:
                 return got if got is not None else base

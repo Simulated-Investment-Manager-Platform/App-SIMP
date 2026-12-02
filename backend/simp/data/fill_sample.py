@@ -44,17 +44,11 @@ def _days(md: MarketData, i0: int, i1: int, n: int) -> list[tuple[int, str]]:
     return sorted(picked[:n])
 
 
-def sample_plan(
-    md: MarketData,
-    smap: pl.DataFrame,
-    start: date,
-    end: date,
-    n_names: int,
-    n_days: int,
-    traded: dict[int, float] | None = None,
-    seed: int = 7,
-) -> pl.DataFrame:
-    """Rows (ticker, mic, date, permno, stratum, day_kind, spread_ticks, adv20) for the L3 pull."""
+def strata(
+    md: MarketData, start: date, end: date
+) -> tuple[int, int, np.ndarray, dict[int, str], np.ndarray, np.ndarray]:
+    """Session index range of the window, candidate name columns, each one's stratum, median spread in
+    ticks and median ADV20 over the window."""
     cal = md.cal
     i0, i1 = cal.index(cal.on_or_after(start)), cal.index(cal.on_or_before(end))
     win = slice(i0, i1 + 1)
@@ -75,6 +69,21 @@ def sample_plan(
         ): f"{'constrained' if constrained[j] else 'wide'}_{'high' if adv[j] >= med[bool(constrained[j])] else 'low'}_adv"
         for j in cand
     }
+    return i0, i1, cand, stratum, ticks, adv
+
+
+def sample_plan(
+    md: MarketData,
+    smap: pl.DataFrame,
+    start: date,
+    end: date,
+    n_names: int,
+    n_days: int,
+    traded: dict[int, float] | None = None,
+    seed: int = 7,
+) -> pl.DataFrame:
+    """Rows (ticker, mic, date, permno, stratum, day_kind, spread_ticks, adv20) for the L3 pull."""
+    i0, i1, cand, stratum, ticks, adv = strata(md, start, end)
     rng = np.random.default_rng(seed)
     per = max(n_names // len(STRATA), 1)
     names: list[int] = []

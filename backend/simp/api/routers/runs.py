@@ -127,6 +127,27 @@ def check(cfg: dict[str, Any], _: User = Depends(current_user)) -> dict[str, Any
             )
     else:
         add("execution model", True, f"{c.execution_model} available on {label} data")
+    if c.cost.model == "learned":
+        try:
+            lc = orch.resolve_cost_model(c).cost
+            add(
+                "cost model",
+                True,
+                (
+                    f"T2 replays real minute prices and charges crossing slices {lc.learned} "
+                    f"({(lc.learned_sha or '')[:12]}) beyond the half-spread"
+                    if str(c.execution_model) == "T2"
+                    else f"T1 charges continuous orders {lc.learned} ({(lc.learned_sha or '')[:12]})"
+                )
+                + (" plus T1's impact" if lc.learned_add_t1_impact else "")
+                + (
+                    "; orders it cannot price stay plain T2, flagged COST_MODEL_FALLBACK"
+                    if str(c.execution_model) == "T2"
+                    else "; orders it cannot price are charged the formula, flagged COST_MODEL_FALLBACK"
+                ),
+            )
+        except DataMissingError as e:
+            add("cost model", False, str(e), "simp data register-tca-models ../research/tca_model/models")
     if c.fill.model == "surface":
         try:
             pinned = orch.resolve_fill_surface(c).fill.surface or ""

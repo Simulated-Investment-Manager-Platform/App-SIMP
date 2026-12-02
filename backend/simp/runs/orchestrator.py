@@ -146,6 +146,7 @@ def submit(cfg: RunConfig, user: str = "cli", *, enqueue: bool = True) -> str:
         cfg = cfg.model_copy(update={"data_snapshot": latest_snapshot()})
     Lake().snapshot(cfg.data_snapshot or "")  # raises if missing
     cfg = resolve_fill_surface(cfg)
+    cfg = resolve_cost_model(cfg)
     cfg = resolve_book_files(cfg)
     h = cfg.config_hash()
     run_id = run_id_for(h, f"{time.time_ns()}:{user}")
@@ -204,6 +205,36 @@ def resolve_fill_surface(cfg: RunConfig) -> RunConfig:
         )
     FillSurface.load(sha, root)  # raises if missing or changed
     return cfg.model_copy(update={"fill": cfg.fill.model_copy(update={"surface": sha})})
+
+
+def resolve_cost_model(cfg: RunConfig) -> RunConfig:
+    """Pin the learned cost model a ``cost.model = learned`` run charges: the newest registration of
+    ``cost.learned`` unless ``cost.learned_sha`` is given (simp/analytics/tca_models.py)."""
+    if cfg.cost.model != "learned":
+        return cfg
+    from simp.analytics.tca_models import builtin_models, latest_by_name, load
+
+    root = Lake().root
+    if cfg.cost.learned in {c["name"] for c, _ in builtin_models()}:
+        raise DataMissingError(
+            f"cost.learned = {cfg.cost.learned} is SIMP's own formula: use cost.model = formula"
+        )
+    sha = cfg.cost.learned_sha
+    if sha is None:
+        cards = [c for c in latest_by_name(root) if c["name"] == cfg.cost.learned]
+        if not cards:
+            raise DataMissingError(
+                f"no cost model named {cfg.cost.learned} is registered: "
+                "`simp data register-tca-models ../research/tca_model/models` (notebook 03), "
+                "listed by `simp data tca-models`"
+            )
+        sha = str(cards[0]["sha256"])
+    m = load(sha, root)  # raises if missing or changed
+    if m.meta.get("role") == "range":
+        raise DataMissingError(f"{m.name} is a percentile (range) model, not a cost estimate")
+    return cfg.model_copy(
+        update={"cost": cfg.cost.model_copy(update={"learned_sha": sha, "learned": m.name})}
+    )
 
 
 def resolve_book_files(cfg: RunConfig) -> RunConfig:
@@ -314,6 +345,8 @@ def execute(run_id: str) -> str:
         )
         if cfg.fill.model == "surface" and cfg.fill.surface:
             hashes |= {"fill_surface": cfg.fill.surface}
+        if cfg.cost.model == "learned" and cfg.cost.learned_sha:
+            hashes |= {"cost_model": cfg.cost.learned_sha}
             _set(run_id, data_snapshot_hashes=hashes)
         if cfg.fill.model != "always":
             fi = md.fill
@@ -786,8 +819,35 @@ def build_summary(
         },
         "concentration": concentration_by_date(tca_rows) if tca_rows else [],
         "fill": _fill_summary(cfg, out, tca_rows),
+        "cost_model": _cost_model_summary(cfg, out),
     }
     return clean_json(summ)
+
+
+def _cost_model_summary(cfg: RunConfig, out: EngineOutput) -> dict[str, Any]:
+    """What continuous orders were charged: SIMP's formula, or a learned model (T1: as each order's cost; T2: as
+    the depth cost beyond the touch, on top of the real minute prices) and how many orders fell back."""
+    if cfg.cost.model != "learned":
+        return {"model": "formula"}
+    learned: set[str] = set()
+    fallback: set[str] = set()
+    for f in out.fills:
+        r = f.ref_snapshot or {}
+        if "learned_bps" in r:
+            learned.add(f.trader_order_id)
+        elif "COST_MODEL_FALLBACK" in (r.get("flags") or []):
+            fallback.add(f.trader_order_id)
+    n = len(learned) + len(fallback)
+    return {
+        "model": "learned",
+        "name": cfg.cost.learned,
+        "sha256": cfg.cost.learned_sha,
+        "charged_as": "depth beyond the touch" if str(cfg.execution_model) == "T2" else "order cost",
+        "add_t1_impact": cfg.cost.learned_add_t1_impact,
+        "priced_orders": len(learned),
+        "fallback_orders": len(fallback),
+        "fallback_share": len(fallback) / n if n else 0.0,
+    }
 
 
 def _fill_summary(cfg: RunConfig, out: EngineOutput, tca_rows: list[dict[str, Any]]) -> dict[str, Any]:

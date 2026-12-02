@@ -1,7 +1,8 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, Download } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, ExternalLink } from "lucide-react";
+import Link from "next/link";
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import * as React from "react";
 
@@ -122,7 +123,14 @@ export function Blotter({ runId }: { runId: string }) {
                   <td className="px-2.5 py-1.5 text-right"><CostCell v={r.exec_cost_bps} /></td>
                   <td className="px-2.5 py-1.5 text-right"><CostCell v={r.is_bps} max={150} /></td>
                   <td className="px-2.5 py-1.5 text-right"><CostCell v={r.slip_benchmark_bps} /></td>
-                  <td className="px-2.5 py-1.5"><Status value={r.status} /></td>
+                  <td className="px-2.5 py-1.5">
+                    <span className="flex items-center gap-1.5">
+                      <Status value={r.status} />
+                      <Link href={`/orders/${r.pm_order_id}`} onClick={(e) => e.stopPropagation()} aria-label="Full order history" title="Full order history" className="rounded p-0.5 text-ink-3 hover:bg-line hover:text-accent">
+                        <ExternalLink className="h-3 w-3" />
+                      </Link>
+                    </span>
+                  </td>
                 </tr>
                 {open[r.pm_order_id] && <TraderRows runId={runId} pmOrderId={r.pm_order_id} />}
               </React.Fragment>

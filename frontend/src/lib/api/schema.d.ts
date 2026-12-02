@@ -890,6 +890,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tca/cost-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Cost Models
+         * @description Pre-trade cost models available to the TCA panel: SIMP's T1 formula and the newest registration of each
+         *     model trained by research/tca_model notebook 03, with their test scores.
+         */
+        get: operations["cost_models_api_tca_cost_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/tca/cost-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Run Cost Models
+         * @description What each cost model predicted for this run's continuous orders against what they cost, weighted by
+         *     executed $; which model came closest. Models on daily inputs price orders on any date; the ones reading
+         *     the 30-minute start-to-close history only orders from 2026-03-16.
+         */
+        get: operations["run_cost_models_api_runs__run_id__tca_cost_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/orders/{pm_order_id}/cost-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Order Cost Models
+         * @description Every cost model's estimate for one PM order (the lineage drawer): predicted bps and the average fill
+         *     price it implies, next to what the order realised.
+         */
+        get: operations["order_cost_models_api_orders__pm_order_id__cost_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/search": {
         parameters: {
             query?: never;
@@ -2958,6 +3022,97 @@ export interface operations {
             header?: never;
             path: {
                 run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cost_models_api_tca_cost_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    run_cost_models_api_runs__run_id__tca_cost_models_get: {
+        parameters: {
+            query?: {
+                top?: number;
+                actual?: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    order_cost_models_api_orders__pm_order_id__cost_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pm_order_id: string;
             };
             cookie?: never;
         };

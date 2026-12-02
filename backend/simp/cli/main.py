@@ -195,6 +195,32 @@ def register_fill_validation(path: Path) -> None:
     typer.echo(f"fill validation {sha[:12]} registered")
 
 
+@data_app.command("register-tca-models")
+def register_tca_models(path: Path) -> None:
+    """Register pre-trade cost models (research/tca_model notebook 03 writes one *.joblib per model in
+    research/tca_model/models); the TCA panel compares every registered model with the realised cost."""
+    from simp.analytics.tca_models import register
+    from simp.data.lake.store import Lake
+
+    for sha in register(path, Lake().root):
+        typer.echo(f"registered {sha[:12]}")
+    typer.echo("listed by: simp data tca-models")
+
+
+@data_app.command("tca-models")
+def tca_models() -> None:
+    """The pre-trade cost models the TCA panel uses: SIMP's T1 formula and the newest of each registered name."""
+    from simp.analytics.tca_models import model_cards
+    from simp.data.lake.store import Lake
+
+    for c in model_cards(Lake().root):
+        s = (c.get("scores") or {}).get("later days") or {}
+        typer.echo(
+            f"{c['name']:22s} {c.get('kind', ''):9s} {str(c['sha256'])[:12]:14s} "
+            f"R2 {s.get('R2', float('nan')):.3f}  MAE {s.get('MAE', float('nan')):.2f}  {c.get('description', '')}"
+        )
+
+
 @data_app.command("fill-surfaces")
 def fill_surfaces() -> None:
     """List the registered fill-probability surfaces (latest last)."""
@@ -625,42 +651,65 @@ def lab_fill_sample_plan(
 
 @lab_app.command("tca-plan")
 def lab_tca_plan(
-    names: int = typer.Option(100, help="names, split evenly over 4 tick-size x ADV strata"),
-    days: int = typer.Option(
-        8, help="sessions per name: rebalance days, high-volatility days, then ordinary ones"
+    names: int = typer.Option(
+        0, help="0 = every name with start-to-close history; else this many (4 strata)"
     ),
-    start: str = typer.Option(
-        "2025-03-03", help="BMLL's 30-minute history starts 2025-01-01; features need ~30 sessions"
-    ),
-    end: str = typer.Option("2026-07-31"),
+    days: int = typer.Option(0, help="0 = every eligible session of each name; else this many per name"),
+    start: str = typer.Option("", help="default: the first session with start-to-close history"),
+    end: str = typer.Option("", help="default: the snapshot's last session"),
     out: Path = typer.Option(Path("tca_l3_plan.csv")),
 ) -> None:
-    """Write the (ticker, mic, date, permno, adv30) plan for the Lab target notebook
-    (research/tca_model/01_tca_target_from_l3.ipynb; docs/tca-regression.md)."""
+    """Write the plan for the Lab target notebook (research/tca_model/01_tca_target_from_l3_fast_v2.ipynb;
+    docs/tca-regression.md): one row per ticker-day with start-to-close history, each with its FIGI,
+    BMLL ticker, ADV30 and venue share. By default every name on every such day."""
     from datetime import date
+
+    import polars as pl
 
     from simp.data.lake.store import Lake
     from simp.data.market import load_market
-    from simp.data.stc_features import lab_plan
+    from simp.data.stc_features import features, lab_plan
     from simp.runs.orchestrator import latest_snapshot
 
     lake = Lake()
     snap = latest_snapshot()
     md = load_market(snap, str(lake.root))
+    feats = features(lake, snap)
+    eligible = feats.filter((pl.col("bucket") == 1) & pl.col("hist_stc_vol_bps").is_not_null()).select(
+        "permno", "date"
+    )
+    first = eligible["date"].min()
+    if not isinstance(first, date):
+        raise typer.BadParameter("no session has start-to-close history yet (pull the 30-minute data first)")
+    d0 = date.fromisoformat(start) if start else first
+    d1 = date.fromisoformat(end) if end else md.sessions[-1]
+    try:
+        vshare = lake.read(snap, "derived", "venue_share")
+    except Exception:  # noqa: BLE001 - older snapshot: the notebook falls back to its default
+        vshare = None
     plan = lab_plan(
         md,
         lake.read(snap, "derived", "security_map"),
-        date.fromisoformat(start),
-        date.fromisoformat(end),
-        names,
-        days,
+        d0,
+        d1,
+        names or None,
+        days or None,
+        eligible,
+        vshare,
+        lake.read(snap, "bmll", "reference_listing"),
     )
     plan.write_csv(out)
+    n = plan.height
     typer.echo(
-        f"wrote {out}: {plan.height} ticker-days, {plan['permno'].n_unique() if plan.height else 0} names, "
-        f"{plan['date'].n_unique() if plan.height else 0} sessions ({md.data_label} snapshot {snap[:12]})"
+        f"wrote {out}: {n} ticker-days, {plan['permno'].n_unique() if n else 0} names, "
+        f"{plan['date'].n_unique() if n else 0} sessions {d0} to {d1} ({md.data_label} snapshot {snap[:12]}); "
+        f"without FIGI {int(plan['figi'].is_null().sum()) if n else 0}, without venue share "
+        f"{int(plan['venue_share'].is_null().sum()) if n else 0}; Lab time ~{n / 702 * 10 / 2 / 60:.1f} h "
+        "with 16 workers"
     )
-    typer.echo("next: upload it with research/tca_model/01_tca_target_from_l3.ipynb to the BMLL Data Lab")
+    typer.echo(
+        "next: upload it with research/tca_model/01_tca_target_from_l3_fast_v2.ipynb to the BMLL Data Lab"
+    )
 
 
 # ------------------------------------------------------------------ services

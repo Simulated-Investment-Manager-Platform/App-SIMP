@@ -107,6 +107,7 @@ Use a stronger password than `simp` anywhere other than your laptop.
 ## 4. Set up the backend
 
 ```bash
+brew install libomp             # macOS only: LightGBM and XGBoost (TCA cost models) need OpenMP
 cd backend
 uv sync --all-extras            # creates .venv with Python 3.12 and exact pinned versions from uv.lock
 cp .env.example .env
@@ -335,6 +336,7 @@ uv run simp report <RUN_ID>
 - **TCA**: notional-weighted cost by size against liquidity, method comparison, heatmap, the one-date study
   (2026-03-20 by default).
 - **Blotter**: expand any order PM → trader → child → fill, and click it for the full lineage with an intraday chart.
+  Click any fill there for its history and cost; *Full order history* (or the ↗ beside the status) opens the order's own page.
 - **Studies**: run the **TD decomposition chain** and the **Provisional dividend rule** study.
 
 ### 8.4 Golden replay against the handoff (recommended)

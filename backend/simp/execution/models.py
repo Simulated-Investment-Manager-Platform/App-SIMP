@@ -58,6 +58,8 @@ from simp.errors import ExecutionModelUnavailable
 from simp.execution.fill_prob import TICK, FillModel, Posting, make_fill_model, model_label
 from simp.execution.impact import arrival_is_bps, auction_impact_bps, participation_impact_bps
 from simp.execution.intraday import IntradayService, minutes_from_open, ts_at
+from simp.execution.learned_cost import CONTINUOUS as LEARNED_STRATEGIES
+from simp.execution.learned_cost import FALLBACK_FLAG, LearnedCost
 from simp.rng import component_rng
 
 CLOSE = time(16, 0)
@@ -99,8 +101,19 @@ class Executor:
         seed: int,
         fill: FillModelParams | None = None,
         broker_quality: bool = False,
+        snapshot: str | None = None,
     ) -> None:
         self.md, self.intra, self.model, self.cost, self.ids = md, intraday, model, cost, ids
+        # a learned pre-trade cost model as T1's charged cost (simp/execution/learned_cost.py)
+        self.learned: LearnedCost | None = None
+        self._lc: dict[str, float] = {}
+        if cost.model == "learned" and model in (ExecutionModel.T1, ExecutionModel.T2):
+            if not (cost.learned_sha and snapshot):
+                raise ExecutionModelUnavailable(
+                    "cost.model = learned needs the model pinned (cost.learned_sha, set when the run is "
+                    "submitted) and the run's lake snapshot"
+                )
+            self.learned = LearnedCost(cost.learned_sha, md, snapshot)
         self.broker_quality = broker_quality
         self.run_id, self.seed = run_id, seed
         self.fillp = fill or FillModelParams()
@@ -226,6 +239,7 @@ class Executor:
     # ------------------------------------------------------------------ main
     def execute(self, i: int, orders: list[TraderOrder]) -> DayResult:
         self._i = i
+        self._lc = self.learned.predict_day(i, orders) if self.learned else {}
         children: list[ChildOrder] = []
         fills: list[Fill] = []
         moc_q: dict[tuple[int, int], float] = defaultdict(float)
@@ -506,6 +520,55 @@ class Executor:
             return {"pov_rate": self._pov_rate(o)}
         return {}
 
+    def _learned_imp(
+        self, o: TraderOrder, imp: float, mult: float, adv: float, sig: float, spread_part: float | None
+    ) -> tuple[float, dict[str, object]]:
+        """T1's charged cost for a continuous order under ``cost.model = learned``: the model's prediction (times
+        the broker's impact multiplier; less ``spread_part`` when the spread is charged per fill), plus T1's
+        participation impact when ``learned_add_t1_impact``. Orders it cannot price keep the formula, flagged."""
+        if self.learned is None:
+            return imp, {}
+        b = self._lc.get(o.trader_order_id)
+        if b is None:
+            return imp, {"cost_model": "formula", "flags": [FALLBACK_FLAG]}
+        if spread_part is not None:
+            b = max(b - spread_part, 0.0)
+        new = mult * b
+        if self.cost.learned_add_t1_impact:
+            new += mult * participation_impact_bps(o.quantity, adv, sig, self.cost)
+        return new, {
+            "cost_model": self.learned.name,
+            "cost_model_sha": self.learned.sha[:12],
+            "learned_bps": round(b, 4),
+        }
+
+    def _t2_learned(
+        self, o: TraderOrder, bq: BrokerQuality, i: int, j: int
+    ) -> tuple[float, float, dict[str, object], list[str]]:
+        """T2 hybrid (``cost.model = learned``): T2 prices slices at the real minute mid and charges crossing slices
+        the half-spread, with no cost for size beyond the touch. The learned model's cost less that half-spread is
+        the expected cost of walking deeper into the book: charged on crossing slices. Returns (depth bps, T1 impact
+        bps when ``learned_add_t1_impact``, tags and flags for the fills); a trader order the model cannot price stays plain
+        T2, flagged."""
+        if self.learned is None or str(o.strategy) not in LEARNED_STRATEGIES:
+            return 0.0, 0.0, {}, []
+        b = self._lc.get(o.trader_order_id)
+        if b is None:
+            return 0.0, 0.0, {"cost_model": "replay"}, [FALLBACK_FLAG]
+        mult = self._impact_mult(o, bq, i, j) if bq is not NEUTRAL else 1.0
+        half = 0.5 * float(np.nan_to_num(self.md.spread_bps[i, j]))
+        depth = mult * max(b - half, 0.0)
+        t1 = 0.0
+        if self.cost.learned_add_t1_impact:
+            t1 = mult * participation_impact_bps(o.quantity, self._adv(i, j), self._sigma(i, j), self.cost)
+        ref = {
+            "cost_model": self.learned.name,
+            "cost_model_sha": self.learned.sha[:12],
+            "learned_bps": round(b, 4),
+            "learned_depth_bps": round(depth, 4),
+        }
+        return depth, t1, ref, []
+
     def _t1_continuous(
         self, o: TraderOrder, i: int, j: int, rng: np.random.Generator
     ) -> tuple[list[ChildOrder], list[Fill]]:
@@ -522,6 +585,9 @@ class Executor:
             imp = arrival_is_bps(o.quantity, adv, sig, spr, self.cost)
         else:
             imp = participation_impact_bps(o.quantity, adv, sig, self.cost)
+        imp, cost_ref = self._learned_imp(
+            o, imp, mult if bq is not NEUTRAL else 1.0, adv, sig, spread_part=None
+        )
         passive_share = 0.45 if bq.passive_share is None else bq.passive_share
         minutes, qty, venues, facs = self._slices(o, i, j, rng)
         children, fills = [], []
@@ -555,6 +621,7 @@ class Executor:
                         "impact_bps": round(imp, 4),
                         **self._algo_ref(o, fac),
                         **self._broker_ref(bq, mult),
+                        **cost_ref,
                     },
                 )
             )
@@ -575,6 +642,15 @@ class Executor:
         base_imp = participation_impact_bps(o.quantity, self._adv(i, j), self._sigma(i, j), self.cost)
         if bq is not NEUTRAL:
             base_imp *= mult
+        # the spread is charged per crossing fill below: a learned total cost contributes beyond half of it
+        base_imp, cost_ref = self._learned_imp(
+            o,
+            base_imp,
+            mult if bq is not NEUTRAL else 1.0,
+            self._adv(i, j),
+            self._sigma(i, j),
+            spread_part=0.5 * float(md.spread_bps[i, j]),
+        )
         passive_share = fp.passive_share if bq.passive_share is None else bq.passive_share
         imp = base_imp
         minutes, qty, venues, facs = self._slices(o, i, j, rng)
@@ -606,7 +682,7 @@ class Executor:
                     str(Liquidity.REMOVE),
                     str(MarketState.CONTINUOUS_TRADING),
                     model,
-                    {**ref, "impact_bps": round(imp, 4), "fill_model": self.fill_label, **extra},
+                    {**ref, "impact_bps": round(imp, 4), "fill_model": self.fill_label, **extra, **cost_ref},
                 )
             )
             return ch
@@ -667,6 +743,7 @@ class Executor:
                             "rest_s": round(got.seconds, 3),
                             "limit": limit,
                             **algo,
+                            **cost_ref,
                         },
                     )
                 )
@@ -719,6 +796,7 @@ class Executor:
         done = 0.0
         fm, fp = self.fill_model, self.fillp
         missed = 0.0  # fill models: quantity a passive posting missed, crossed next minute
+        depth_bps, t1_bps, cost_ref, cost_flags = self._t2_learned(o, bq, i, j)
         children: list[ChildOrder] = []
         fills: list[Fill] = []
         bucket: ChildOrder | None = None
@@ -790,6 +868,10 @@ class Executor:
             elif fm is not None:
                 missed = max(missed - q, 0.0)
                 extra = {"fill_model": self.fill_label}
+            if depth_bps or t1_bps:  # the learned depth beyond the touch: crossing slices only
+                charged = (depth_bps if liq == Liquidity.REMOVE else 0.0) + t1_bps
+                px = px + s * ref["mid"] * charged / 1e4
+                extra = {**extra, "learned_charged_bps": round(charged, 4)}
             fills.append(
                 self._fill(
                     o,
@@ -804,9 +886,10 @@ class Executor:
                         **ref,
                         "interval_volume": float(ivol[m]),
                         "cap": cap,
-                        "flags": flags,
+                        "flags": flags + cost_flags,
                         **({"pov_rate": rate} if pov else {}),
                         **extra,
+                        **cost_ref,
                     },
                 )
             )

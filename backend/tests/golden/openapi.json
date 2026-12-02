@@ -1784,6 +1784,51 @@
     ]
    }
   },
+  "/api/orders/{pm_order_id}/cost-models": {
+   "get": {
+    "description": "Every cost model's estimate for one PM order (the lineage drawer): predicted bps and the average fill\nprice it implies, next to what the order realised.",
+    "operationId": "order_cost_models_api_orders__pm_order_id__cost_models_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "pm_order_id",
+      "required": true,
+      "schema": {
+       "title": "Pm Order Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Order Cost Models Api Orders  Pm Order Id  Cost Models Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Order Cost Models",
+    "tags": [
+     "tca"
+    ]
+   }
+  },
   "/api/orders/{pm_order_id}/lineage": {
    "get": {
     "description": "Full tree for one PM order with fills, reference prices and an intraday price series.",
@@ -3051,6 +3096,71 @@
     ]
    }
   },
+  "/api/runs/{run_id}/tca/cost-models": {
+   "get": {
+    "description": "What each cost model predicted for this run's continuous orders against what they cost, weighted by\nexecuted $; which model came closest. Models on daily inputs price orders on any date; the ones reading\nthe 30-minute start-to-close history only orders from 2026-03-16.",
+    "operationId": "run_cost_models_api_runs__run_id__tca_cost_models_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "run_id",
+      "required": true,
+      "schema": {
+       "title": "Run Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "top",
+      "required": false,
+      "schema": {
+       "default": 300,
+       "title": "Top",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "actual",
+      "required": false,
+      "schema": {
+       "default": "vwap",
+       "title": "Actual",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Run Cost Models Api Runs  Run Id  Tca Cost Models Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Run Cost Models",
+    "tags": [
+     "tca"
+    ]
+   }
+  },
   "/api/runs/{run_id}/tca/dates": {
    "get": {
     "operationId": "tca_dates_api_runs__run_id__tca_dates_get",
@@ -3760,6 +3870,30 @@
     "summary": "Get Study",
     "tags": [
      "runs"
+    ]
+   }
+  },
+  "/api/tca/cost-models": {
+   "get": {
+    "description": "Pre-trade cost models available to the TCA panel: SIMP's T1 formula and the newest registration of each\nmodel trained by research/tca_model notebook 03, with their test scores.",
+    "operationId": "cost_models_api_tca_cost_models_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Cost Models Api Tca Cost Models Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Cost Models",
+    "tags": [
+     "tca"
     ]
    }
   },

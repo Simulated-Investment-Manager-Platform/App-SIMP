@@ -156,7 +156,10 @@ builds the spec; submit with `bmll.compute.create_job` inside the Lab):
   `lake/bmll/tpm_cache/`. Each (date, name) is fetched once, ever; later runs reuse the cache. If the
   fund has an earlier finished run, its orders are prefetched in one batch first (stage
   `fetch_bars`). The run records the hash of every bar file it read (`t2_bars` in the run's data
-  hashes). Requirements for the shell that runs the API and worker: `uv` on PATH and the BMLL
+  hashes). Each session's bars are fetched before its orders' arrival prices (and relative LOC limits)
+  are set, and a run reads cached bars only for the names its own intraday orders trade that day, so a
+  first run, its replay, and a run after other runs filled the cache all price alike (before Dec 2026 a
+  first run priced the arrivals of names it had to fetch at the day's VWAP). Requirements for the shell that runs the API and worker: `uv` on PATH and the BMLL
   variables (`BMLL_KEY_PATH`, `BMLL_USERNAME`, `BMLL_LAB_ORG_ID`) exported or in `backend/.env`.
   Turn it off with `SIMP_T2_AUTO_FETCH=false`.
 
@@ -199,12 +202,19 @@ The puller prints any metric the account doesn't have. The model then uses its p
 input and flags the affected postings. `book_30m` is about 13 times the size of the daily pull.
 Skip `--fill-30m` to start with: without it, the time of day follows SIMP's volume curve. BMLL keeps
 30-minute history from 2025-01-01 only, so the puller starts `book_30m` there whatever `--start` says;
-earlier days use the volume curve. (BMLL also marks intraday metrics as deprecated.) It also pulls the 30-minute
+earlier days use the volume curve. (BMLL also marks intraday metrics as deprecated.) Only the volumes
+(`ExecutedVolume`, `DeleteVolume`) go back that far: the book metrics (`LiquidityAroundBBO`, `Spread`,
+midpoints) start 2026-03-02 and cover about 80% of names, so the puller asks for volumes only before
+that date and for every metric from it. It also pulls the 30-minute
 midpoints (`Open/High/Low/Close|Midpoint`) and `Spread|RelTWA` for the TCA regression features
-([tca-regression.md](tca-regression.md)). The 30M
-timestamps are mapped to buckets 0–12 (09:30 New York = 0). If BMLL stamps bucket ends, the puller
-detects it and shifts them. A snapshot built without fill data still runs fill models, on priors,
-and every posting is flagged `NO_BMLL_FILL_DATA`.
+([tca-regression.md](tca-regression.md)). BMLL stamps each 30-minute row with the bucket's **end**
+(the row stamped 09:30 is the pre-open, 16:00 is 15:30–16:00); the puller maps them to buckets 0–12
+(09:30–10:00 New York = 0) and drops the pre-open. Pulls made before this was fixed (November 2026)
+are one bucket late and lack 15:30–16:00: pull `--fill-30m` again (the old chunks are not reused) and
+register it; `simp data tca-dataset` and `simp lab tca-plan` refuse the old data. To add later dates, pull them into a new folder and fold it in with
+`puller.py --merge <new folder> --out <main folder>` (the puller refuses other dates in a folder that
+holds a pull: its saved batches are keyed by listings, not dates). A snapshot built
+without fill data still runs fill models, on priors, and every posting is flagged `NO_BMLL_FILL_DATA`.
 
 ## 6. Register the BMLL files
 

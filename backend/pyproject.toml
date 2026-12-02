@@ -24,6 +24,10 @@ dependencies = [
   "pyyaml>=6.0.2",
   "httpx>=0.28,<1",
   "itsdangerous>=2.2",
+  "scikit-learn>=1.6,<2",
+  "joblib>=1.4",
+  "lightgbm>=4.5",
+  "xgboost>=2.1",
 ]
 
 [project.optional-dependencies]

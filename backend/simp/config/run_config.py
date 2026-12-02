@@ -84,6 +84,16 @@ class CostModelParams(BaseModel):
     auction_cap: float = 0.25  # excess over 25% of expected auction volume spills to continuous
     t2_interval_cap: float = 0.10  # T2: max share of each interval's volume
     moc_auction_share: float | None = Field(None, gt=0, le=0.5)  # overrides the desk policy's 5% MOC share
+    # What continuous orders (TWAP/VWAP/POV/IS/high touch) are charged: SIMP's formula above, or a learned
+    # pre-trade cost model registered in the lake (simp/analytics/tca_models.py; docs/tca-regression.md). T1
+    # charges its prediction as the order's cost; T2 (a hybrid) charges crossing slices its cost beyond the
+    # half-spread, on top of the real minute prices.
+    model: Literal["formula", "learned"] = "formula"
+    learned: str = "ensemble_daily"  # registered model name; pinned to learned_sha when the run is submitted
+    learned_sha: str | None = None
+    # The models learned from replays with no market-impact feedback, so they understate large orders' lasting
+    # impact: True also charges T1's participation impact (Y sigma sqrt(Q/ADV)) on top.
+    learned_add_t1_impact: bool = False
 
 
 class FillModelParams(BaseModel):
@@ -251,6 +261,14 @@ class RunConfig(BaseModel):
             raise ValueError("initial_aum must be positive")
         if self.strategy == "synthetic_generator" and self.execution_model == ExecutionModel.T0:
             raise ValueError("the Phase 1 generator prices around VWAP; use T1 or T2, not T0")
+        if self.cost.model == "learned" and self.execution_model not in (
+            ExecutionModel.T1,
+            ExecutionModel.T2,
+        ):
+            raise ValueError(
+                "a learned cost model is charged by T1 (as each order's cost) or T2 (as the depth cost beyond the "
+                "touch, on top of the real minute prices); T0 fills everything at the close"
+            )
         if self.fill.model != "always" and self.execution_model == ExecutionModel.T0:
             raise ValueError(
                 "fill models apply to T1 and T2 continuous trading; T0 fills everything at the close"
@@ -279,6 +297,9 @@ class RunConfig(BaseModel):
             data.pop("books")
         if self.broker_quality == "uniform":  # ... and from before broker profiles
             data.pop("broker_quality")
+        if self.cost.model == "formula":  # ... and from before learned cost models
+            for k in ("model", "learned", "learned_sha", "learned_add_t1_impact"):
+                data["cost"].pop(k, None)
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     def config_hash(self) -> str:

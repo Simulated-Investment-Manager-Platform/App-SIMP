@@ -130,6 +130,7 @@ class Engine:
             cfg.seed,
             fill=cfg.fill,
             broker_quality=cfg.broker_quality == "profiles",
+            snapshot=cfg.data_snapshot,
         )
         self.fund_type = {
             "synthetic_generator": FundType.SYNTHETIC,
@@ -170,6 +171,8 @@ class Engine:
         self.target_weights: list[TargetWeight] = []
         self.pm_orders: list[PmOrder] = []
         self.trader_orders: list[TraderOrder] = []
+        # trader orders built this session whose arrival price waits for the session's bars (_price_arrivals)
+        self._unpriced: dict[str, tuple[PmOrder, time, bool]] = {}
         self.programs: list[Program] = []
         self.children: list[ChildOrder] = []
         self.fills: list[Fill] = []
@@ -450,27 +453,17 @@ class Engine:
         day = md.sessions[i]
         start, end = ny_ts(day, window[0]), ny_ts(day, window[1])
         start = max(start, o.decision_ts)
-        j = md.j(o.permno)
-        arrival = self.intra.price_at(i, j, minutes_from_open(window[0]))
-        if not math.isfinite(arrival):  # the name did not trade today (halted / delisted)
-            arrival = float(self.prior_close(i)[j]) if i > 0 else float("nan")
-            if not math.isfinite(arrival):
-                arrival = o.decision_price
         b = BROKERS[broker]
         comm = (
             b.portfolio_fee_bps
             if strategy == Strategy.PORTFOLIO_TRADE and b.portfolio_fee_bps is not None
             else b.commission_bps
         )
-        if strategy == Strategy.LOC and params.get("limit") is None and params.get("limit_bps") is not None:
-            # a policy limit is relative: limit_bps through the price at entry (or the prior close)
-            ref = (
-                arrival if params.get("limit_ref", "arrival") == "arrival" else float(self.prior_close(i)[j])
-            )
-            if not math.isfinite(ref):
-                ref = o.decision_price
-            lim = ref * (1 + side_sign(o.side) * float(params["limit_bps"]) / 1e4)
-            params = {**params, "limit": round(lim, 2)}
+        relative_limit = (
+            strategy == Strategy.LOC and params.get("limit") is None and params.get("limit_bps") is not None
+        )
+        if relative_limit:  # set with the arrival price (_price_arrivals)
+            params = {**params, "limit": None}
         if o.answer_key is not None:
             params = {**params, "answer_key": o.answer_key}
         t = TraderOrder(
@@ -484,7 +477,7 @@ class Engine:
             float(qty),
             start,
             end,
-            round(arrival, 4),
+            float("nan"),  # priced once the session's bars are in (_price_arrivals)
             params,
             str(TraderStatus.NEW),
             float(comm),
@@ -492,7 +485,37 @@ class Engine:
             side=o.side,
         )
         self.trader_orders.append(t)
+        self._unpriced[t.trader_order_id] = (o, window[0], relative_limit)
         return t
+
+    def _price_arrivals(self, i: int, traders: list[TraderOrder]) -> None:
+        """Each trader order's arrival price (the mid when its window opens), and a relative LOC limit through
+        it. Priced after T2 has fetched the session's bars, so a first run and its replay price alike."""
+        md = self.md
+        for t in traders:
+            pending = self._unpriced.pop(t.trader_order_id, None)
+            if pending is None:
+                continue
+            o, w0, relative_limit = pending
+            j = md.j(o.permno)
+            arrival = self.intra.price_at(i, j, minutes_from_open(w0))
+            if not math.isfinite(arrival):  # the name did not trade today (halted / delisted)
+                arrival = float(self.prior_close(i)[j]) if i > 0 else float("nan")
+                if not math.isfinite(arrival):
+                    arrival = o.decision_price
+            t.arrival_price = round(arrival, 4)
+            if relative_limit:
+                # a policy limit is relative: limit_bps through the price at entry (or the prior close)
+                ref = (
+                    arrival
+                    if t.params.get("limit_ref", "arrival") == "arrival"
+                    else float(self.prior_close(i)[j])
+                )
+                if not math.isfinite(ref):
+                    ref = o.decision_price
+                t.params["limit"] = round(
+                    ref * (1 + side_sign(o.side) * float(t.params["limit_bps"]) / 1e4), 2
+                )
 
     def _desk(self, i: int, orders: list[PmOrder]) -> list[TraderOrder]:
         md = self.md
@@ -605,6 +628,9 @@ class Engine:
                 )
                 o.released_qty += leg.quantity
             o.status = "WORKING"
+        if self.bar_cache is not None:  # T2 on live data: the bars the intraday orders need, before pricing
+            self._ensure_bars(i, trader)
+        self._price_arrivals(i, trader)
         self._price_risk_bids(i, trader, programs)
         self.programs += programs.values()
         # invariant: sum(trader qty) <= PM qty (execution basis)
@@ -874,22 +900,23 @@ class Engine:
 
     # ------------------------------------------------------------------ main loop
     def _ensure_bars(self, i: int, traders: list[TraderOrder]) -> None:
-        """Before T2 executes a session, fetch bars for that day's intraday orders the cache lacks."""
+        """Before a session's arrival prices are set and it executes (T2): this run reads the cached bars of the
+        names its intraday orders trade today, fetching the ones the cache lacks. Bars other runs cached for
+        other names are not read, so the run's result does not depend on what else has run."""
         import polars as pl
 
         from simp.data.t2_bars import INTRADAY_STRATEGIES
 
         assert self.bar_cache is not None  # noqa: S101 - caller checks
         md = self.md
-        want = sorted(
-            {
-                o.permno
-                for o in traders
-                if o.strategy in INTRADAY_STRATEGIES and not self.intra.has_bars(i, md.pos[o.permno])
-            }
-        )
-        if want and self.bar_cache.ensure(
-            pl.DataFrame({"date": [md.sessions[i]] * len(want), "permno": want})
+        names = {o.permno for o in traders if o.strategy in INTRADAY_STRATEGIES}
+        if not names:
+            return
+        self.bar_cache.want(md.sessions[i], names)
+        self.intra.forget(i)
+        missing = sorted(p for p in names if not self.intra.has_bars(i, md.pos[p]))
+        if missing and self.bar_cache.ensure(
+            pl.DataFrame({"date": [md.sessions[i]] * len(missing), "permno": missing})
         ):
             self.intra.forget(i)
 
@@ -942,10 +969,8 @@ class Engine:
             if self.paper:
                 day_fills = self._paper_fills(i, todays)
             else:
-                traders = self._desk(i, todays) if todays else []
+                traders = self._desk(i, todays) if todays else []  # T2: fetches the session's bars
                 # 4-5. execution
-                if self.bar_cache is not None and traders:
-                    self._ensure_bars(i, traders)
                 res = self.executor.execute(i, traders)
                 self.children += res.children
                 day_fills = res.fills

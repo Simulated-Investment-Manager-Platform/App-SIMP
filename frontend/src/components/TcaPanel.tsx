@@ -6,7 +6,9 @@ import { parseAsString, useQueryStates } from "nuqs";
 import * as React from "react";
 
 import { BucketBars, ConcentrationChart, CostScatter, Heatmap, MethodBars } from "@/components/charts";
+import { ZoomableCharts } from "@/components/charts/EChart";
 import { type Col, DataTable } from "@/components/DataTable";
+import { CostModelPanel } from "@/components/CostModelPanel";
 import { FillPanel } from "@/components/FillPanel";
 import { LineageDrawer } from "@/components/Lineage";
 import { Badge, Button, Card, CardHeader, CostCell, DataLabel, Empty, ErrorBox, Select, Seg, Skeleton, Stat } from "@/components/ui";
@@ -25,7 +27,16 @@ const ACTUAL_METRICS = [
   ["explicit", "Explicit (fees + commission)"],
 ];
 
+/** Every chart in TCA (and the lineage drawer opened from it) zooms: drag over an area, double-click to reset. */
 export function TcaPanel({ runId }: { runId: string }) {
+  return (
+    <ZoomableCharts>
+      <TcaPanelBody runId={runId} />
+    </ZoomableCharts>
+  );
+}
+
+function TcaPanelBody({ runId }: { runId: string }) {
   const [f, setF] = useQueryStates({
     date: parseAsString.withDefault(""),
     method: parseAsString.withDefault("ACTUAL"),
@@ -178,6 +189,8 @@ export function TcaPanel({ runId }: { runId: string }) {
                 </div>
               </Card>
             </div>
+
+            <CostModelPanel runId={runId} onPick={setPick} />
 
             <FillPanel runId={runId} />
 

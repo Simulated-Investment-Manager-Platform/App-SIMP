@@ -223,6 +223,7 @@ def lineage(pm_order_id: str, _: User = Depends(current_user)) -> dict[str, Any]
             {
                 "ts": f["exec_ts"],
                 "kind": "fill",
+                "fill_id": f["fill_id"],
                 "label": f"{f['venue_mic']} {f['liquidity']}",
                 "price": f["price"],
                 "quantity": f["quantity"],
@@ -237,7 +238,12 @@ def lineage(pm_order_id: str, _: User = Depends(current_user)) -> dict[str, Any]
         }
     )
     timeline.sort(key=lambda x: x["ts"])
-    chart = _intraday(pm, tca)
+    chart, path = _intraday(pm, tca)
+    # each fill's cost against its benchmarks and how the order was executed (simp/analytics/order_history.py)
+    from simp.analytics.order_history import execution_summary, fill_costs
+
+    fill_costs(pm, tca, traders, children, fills, path)
+    execution = execution_summary(pm, tca, traders, children, fills)
     return {
         "pm_order": _clean(pm),
         "decision": dec,
@@ -248,26 +254,46 @@ def lineage(pm_order_id: str, _: User = Depends(current_user)) -> dict[str, Any]
         "fills": [_clean(f) for f in fills],
         "timeline": timeline,
         "chart": chart,
+        "execution": execution,
     }
 
 
-def _intraday(pm: dict[str, Any], tca: dict[str, Any] | None) -> dict[str, Any] | None:
+def _intraday(pm: dict[str, Any], tca: dict[str, Any] | None) -> tuple[dict[str, Any] | None, Any]:
+    """The execution date's chart, and its minute mid path (390 values, execution basis) for the fills'
+    markouts: the synthetic path, the snapshot's Trades Plus bars, else the T2 run's cached bars (read only)."""
+    import numpy as np
+
+    from simp.analytics.order_history import cached_minute_mids
     from simp.api.routers.market import market_data
+    from simp.data.lake.store import Lake
     from simp.execution.intraday import IntradayService
 
     md = market_data()
     if md is None or pm["permno"] not in md.pos:
-        return None
+        return None, None
     i = md.cal.index(pm["exec_date"]) if md.cal.is_session(pm["exec_date"]) else None
     if i is None:
-        return None
+        return None, None
     j = md.j(pm["permno"])
     intra = IntradayService(md)
     p = intra.paths(i)
     f = float(pm["quantity_adjustment_factor"] or 1.0)
-    series = [[k, float(p[j, k])] for k in range(0, 390, 2)] if p is not None else []
+    path = None
+    source = None
+    if p is not None and np.isfinite(p[j]).any():
+        path, source = np.asarray(p[j], dtype=float), "synthetic" if intra.synthetic else "snapshot bars"
+    else:
+        try:
+            path = cached_minute_mids(Lake().root, pm["exec_date"], int(pm["permno"]))
+        except Exception:  # noqa: BLE001 - the chart works without bars
+            path = None
+        source = "T2 bar cache" if path is not None else None
+    series = (
+        [[k, float(path[k])] for k in range(0, 390, 2) if np.isfinite(path[k])] if path is not None else []
+    )
     return {
         "minutes": series,
+        "bars_source": source,
         "basis": "execution-date shares",
         "open": float(md.opn[i, j]),
         "close": float(md.prc[i, j]),
@@ -275,4 +301,4 @@ def _intraday(pm: dict[str, Any], tca: dict[str, Any] | None) -> dict[str, Any] 
         "decision_price_exec_basis": float(pm["decision_price"]) / f,
         "arrival_price": float(tca["arrival_price"]) / f if tca and tca.get("arrival_price") else None,
         "synthetic_intraday": intra.synthetic,
-    }
+    }, path

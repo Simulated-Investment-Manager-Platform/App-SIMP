@@ -264,7 +264,30 @@ export function ConcentrationChart({ dates }: { dates: { date: string; curve: [n
 }
 
 /* ---------------------------------------------------------------- Intraday lineage chart */
-export function IntradayChart({ chart, fills, decision, arrival }: { chart: { minutes: [number, number][]; vwap: number; close: number }; fills: { exec_ts: string; price: number; quantity: number; side: string }[]; decision?: number | null; arrival?: number | null }) {
+export type CostEstimate = { name: string; price: number; shown: boolean };
+
+export function IntradayChart({
+  chart,
+  fills,
+  decision,
+  arrival,
+  estimates = [],
+  range = null,
+  onFillClick,
+  height = 260,
+}: {
+  chart: { minutes: [number, number][]; vwap: number; close: number };
+  fills: { exec_ts: string; price: number; quantity: number; side: string }[];
+  decision?: number | null;
+  arrival?: number | null;
+  /** Pre-trade cost models: the average fill price each one implies (arrival moved by its estimate); toggled in the legend. */
+  estimates?: CostEstimate[];
+  /** The 10–90% range of the cost, as prices. */
+  range?: { lo: number; hi: number } | null;
+  /** Clicking a fill bubble: its index in ``fills``. */
+  onFillClick?: (index: number) => void;
+  height?: number;
+}) {
   const option = React.useCallback(
     (t: Theme): EChartsOption => {
       const toMin = (ts: string) => {
@@ -277,23 +300,143 @@ export function IntradayChart({ chart, fills, decision, arrival }: { chart: { mi
         return `${String(Math.floor(tot / 60)).padStart(2, "0")}:${String(Math.floor(tot % 60)).padStart(2, "0")}`;
       };
       const ref = (name: string, v: number | null | undefined, k: number) =>
-        v ? { name, type: "line" as const, showSymbol: false, color: CATEGORICAL[t][k], lineStyle: { width: 1.5, type: "dashed" as const }, data: [[0, v], [390, v]] } : null;
+        v ? { name, type: "line" as const, silent: true, showSymbol: false, color: CATEGORICAL[t][k], lineStyle: { width: 1.5, type: "dashed" as const }, data: [[0, v], [390, v]] } : null;
       const maxQ = Math.max(1, ...fills.map((f) => f.quantity));
+      const est = estimates.map((e, k) => ({
+        name: `${e.name} est.`,
+        type: "line" as const,
+        silent: true,
+        showSymbol: false,
+        color: CATEGORICAL[t][(k + 5) % CATEGORICAL[t].length],
+        lineStyle: { width: 1.25, type: [2, 3] as any },
+        data: [[0, e.price], [390, e.price]],
+      }));
+      const band = range
+        ? [{
+            name: "Cost range 10–90%",
+            type: "line" as const,
+            data: [],
+            color: CATEGORICAL[t][5],
+            markArea: { silent: true, itemStyle: { color: CATEGORICAL[t][5], opacity: 0.12 }, data: [[{ yAxis: range.lo }, { yAxis: range.hi }]] as any },
+          }]
+        : [];
       return {
-        legend: { top: 0 },
+        legend: { top: 0, type: "scroll", selected: Object.fromEntries(estimates.map((e) => [`${e.name} est.`, e.shown])) },
         tooltip: { trigger: "item", formatter: (p: any) => `${p.seriesName} ${label(p.value[0])}<br/>${Number(p.value[1]).toFixed(4)}${p.value[2] ? ` · ${p.value[2].toLocaleString()} sh` : ""}` },
         xAxis: { type: "value", min: 0, max: 390, ...axisStyle(t), splitLine: { show: false }, axisLabel: { ...axisStyle(t).axisLabel, formatter: (v: number) => label(v) } },
         yAxis: { type: "value", scale: true, ...axisStyle(t) },
         series: [
-          { name: "Mid", type: "line", showSymbol: false, lineStyle: { width: 2 }, color: INK[t].muted, data: chart.minutes },
+          // the lines are silent so a fill bubble sitting on one (a fill at the close, at the mid) still takes the hover and click
+          { name: "Mid", type: "line", silent: true, showSymbol: false, lineStyle: { width: 2 }, color: INK[t].muted, data: chart.minutes },
           ...[ref("Decision", decision, 6), ref("Arrival", arrival, 2), ref("VWAP", chart.vwap, 3), ref("Close", chart.close, 4)].filter(Boolean) as any[],
           { name: "Fills", type: "scatter", color: fills[0]?.side === "SELL" ? SELL(t) : BUY(t), itemStyle: { borderColor: INK[t].surface, borderWidth: 2 }, symbolSize: (v: any) => 8 + 12 * Math.sqrt(v[2] / maxQ), data: fills.map((f) => [Math.min(390, Math.max(0, toMin(f.exec_ts))), f.price, f.quantity]) },
+          ...band,
+          ...est,
         ],
       };
     },
-    [chart, fills, decision, arrival],
+    [chart, fills, decision, arrival, estimates, range],
   );
-  return <EChart option={option} height={260} ariaLabel="Intraday mid price with decision, arrival, VWAP, close and fills" />;
+  const click = React.useCallback(
+    (p: any) => {
+      if (p?.seriesName === "Fills" && typeof p.dataIndex === "number") onFillClick?.(p.dataIndex);
+    },
+    [onFillClick],
+  );
+  return (
+    <EChart
+      option={option}
+      height={height}
+      onClick={onFillClick ? click : undefined}
+      ariaLabel="Intraday mid price with decision, arrival, VWAP, close and fills; click a fill for its history"
+    />
+  );
+}
+
+const nyMinute = (ts: string) => {
+  const ny = new Date(new Date(ts).toLocaleString("en-US", { timeZone: "America/New_York" }));
+  return ny.getHours() * 60 + ny.getMinutes() + ny.getSeconds() / 60 - 570;
+};
+const hhmm = (m: number) => {
+  const tot = 570 + m;
+  return String(Math.floor(tot / 60)).padStart(2, "0") + ":" + String(Math.floor(tot % 60)).padStart(2, "0");
+};
+const shares = (v: number) => (v >= 1e6 ? (v / 1e6).toFixed(1) + "m" : v >= 1e3 ? (v / 1e3).toFixed(0) + "k" : String(v));
+
+/* ---------------------------------------------------------------- One order: cumulative execution */
+export function ExecutionProgress({
+  points,
+  ordered,
+  legs = [],
+}: {
+  points: { ts: string; cum_qty: number }[];
+  ordered: number;
+  legs?: { label: string; start: string; end: string }[];
+}) {
+  const option = React.useCallback(
+    (t: Theme): EChartsOption => {
+      const pts = points.map((p) => [Math.min(390, Math.max(0, nyMinute(p.ts))), p.cum_qty]);
+      return {
+        legend: { top: 0 },
+        grid: { left: 56, right: 16, top: 32, bottom: 32 },
+        tooltip: {
+          trigger: "axis",
+          formatter: (ps: any) => {
+            const p = (ps as any[]).find((x) => x.seriesName === "Executed");
+            return p ? hhmm(p.value[0]) + "<br/>" + Math.round(p.value[1]).toLocaleString() + " sh executed (" + ((p.value[1] / ordered) * 100).toFixed(1) + "%)" : "";
+          },
+        },
+        xAxis: { type: "value", min: 0, max: 390, ...axisStyle(t), splitLine: { show: false }, axisLabel: { ...axisStyle(t).axisLabel, formatter: (v: number) => hhmm(v) } },
+        yAxis: { type: "value", min: 0, max: Math.max(ordered, ...pts.map((p) => p[1])), ...axisStyle(t), axisLabel: { ...axisStyle(t).axisLabel, formatter: (v: number) => shares(v) } },
+        series: [
+          { name: "Executed", type: "line", step: "end", showSymbol: false, color: CATEGORICAL[t][0], areaStyle: { opacity: 0.12 }, data: [[pts[0]?.[0] ?? 0, 0], ...pts] },
+          { name: "Ordered", type: "line", showSymbol: false, color: INK[t].muted, lineStyle: { type: "dashed", width: 1 }, data: [[0, ordered], [390, ordered]] },
+          ...legs.map((l, k) => {
+            const c = CATEGORICAL[t][(k + 2) % CATEGORICAL[t].length];
+            return {
+              name: l.label,
+              type: "line" as const,
+              data: [],
+              color: c,
+              markArea: { silent: true, itemStyle: { color: c, opacity: 0.08 }, data: [[{ xAxis: Math.max(0, nyMinute(l.start)) }, { xAxis: Math.min(390, nyMinute(l.end)) }]] as any },
+            };
+          }),
+        ],
+      };
+    },
+    [points, ordered, legs],
+  );
+  return <EChart option={option} height={240} ariaLabel="Cumulative shares executed through the day against the ordered quantity; shaded bands are the trader orders' windows" />;
+}
+
+/* ---------------------------------------------------------------- One order: implementation shortfall parts */
+export function ShortfallBars({ parts }: { parts: { name: string; bps: number | null; usd: number | null }[] }) {
+  const option = React.useCallback(
+    (t: Theme): EChartsOption => ({
+      grid: { left: 96, right: 64, top: 8, bottom: 24 },
+      tooltip: {
+        trigger: "item",
+        formatter: (p: any) => {
+          const x = parts[p.dataIndex];
+          if (!x) return "";
+          const b = x.bps === null ? "—" : (x.bps > 0 ? "+" : "") + x.bps.toFixed(1) + " bps";
+          return x.name + "<br/>" + b + (x.usd === null ? "" : " · $" + Math.round(x.usd).toLocaleString());
+        },
+      },
+      xAxis: { type: "value", ...axisStyle(t) },
+      yAxis: { type: "category", inverse: true, data: parts.map((p) => p.name), ...axisStyle(t) },
+      series: [
+        {
+          type: "bar",
+          barMaxWidth: 16,
+          data: parts.map((p) => ({ value: p.bps ?? 0, itemStyle: { color: (p.bps ?? 0) > 0 ? SELL(t) : BUY(t), borderRadius: 3 } })),
+          label: { show: true, position: "right", color: INK[t].muted, fontSize: 11, formatter: (p: any) => (p.value > 0 ? "+" : "") + Number(p.value).toFixed(1) },
+        },
+      ],
+    }),
+    [parts],
+  );
+  return <EChart option={option} height={44 + parts.length * 30} ariaLabel="Implementation shortfall by part in bps; positive is a cost" />;
 }
 
 /* ---------------------------------------------------------------- Fill probability: calibration */

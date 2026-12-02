@@ -1,3 +1,4 @@
 *.zip
 tca_dataset.parquet
 tca_l3_plan.csv
+*.joblib

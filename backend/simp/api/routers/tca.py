@@ -437,3 +437,157 @@ def _finite(x: Any) -> bool:
 
 
 __all__ = ["router", "np"]
+
+
+@router.get("/tca/cost-models")
+def cost_models(_: User = Depends(current_user)) -> dict[str, Any]:
+    """Pre-trade cost models available to the TCA panel: SIMP's T1 formula and the newest registration of each
+    model trained by research/tca_model notebook 03, with their test scores."""
+    from simp.analytics.tca_models import model_cards
+    from simp.data.lake.store import Lake
+
+    return clean_json({"models": model_cards(Lake().root)})
+
+
+@router.get("/runs/{run_id}/tca/cost-models")
+def run_cost_models(
+    run_id: str, top: int = 300, actual: str = "vwap", _: User = Depends(current_user)
+) -> dict[str, Any]:
+    """What each cost model predicted for this run's continuous orders against what they cost, weighted by
+    executed $; which model came closest. Models on daily inputs price orders on any date; the ones reading
+    the 30-minute start-to-close history only orders from 2026-03-16."""
+    from simp.analytics.tca_models import ACTUALS, SKIPPED, compare, predict_run
+
+    if actual not in ACTUALS:
+        raise HTTPException(422, f"actual must be one of {list(ACTUALS)}")
+    r = one("select data_snapshot_hashes, config from run where run_id=:r", r=run_id)
+    if not r:
+        raise HTTPException(404, "run not found")
+    snap, note = _features_snapshot(r)
+    if not snap:
+        return {"available": False, "reason": "this run has no lake snapshot"}
+    from simp.data.lake.store import Lake
+
+    preds, cards = predict_run(run_id, snap, Lake().root)
+    cfg = r.get("config") or {}
+    return clean_json(
+        {
+            "available": True,
+            "execution_model": cfg.get("execution_model"),
+            # a run that charged a learned model: its realised costs partly come from that model
+            "charged_cost_model": (cfg.get("cost") or {}).get("learned")
+            if (cfg.get("cost") or {}).get("model") == "learned"
+            else None,
+            "snapshot": snap[:12],
+            "snapshot_note": note,
+            "skipped_models": dict(SKIPPED),
+            **compare(preds, cards, top=top, actual=actual),
+        }
+    )
+
+
+def _features_snapshot(run: dict[str, Any]) -> tuple[str | None, str | None]:
+    """The snapshot the models read their inputs from: the run's own when it has usable 30-minute data, else
+    the newest that has (the inputs are market history, not the run's output), else the run's own (models on
+    daily inputs still price every order). Returns (snapshot, a note when it is not the run's own)."""
+    from simp.analytics.tca_models import history_features, history_note
+    from simp.data.lake.store import Lake
+    from simp.runs.orchestrator import latest_snapshot
+
+    root = Lake().root
+    own = (run.get("data_snapshot_hashes") or {}).get("lake_snapshot")
+    if own and history_features(own, root) is not None:
+        return own, None
+    latest = latest_snapshot()
+    if latest and latest != own and history_features(latest, root) is not None:
+        why = history_note(own) if own else "the run has no snapshot"
+        return (
+            latest,
+            f"inputs from snapshot {latest[:12]}: the run's own has no usable 30-minute data ({why})",
+        )
+    return own, ("no snapshot has usable 30-minute data: only the models on daily inputs" if own else None)
+
+
+@router.get("/orders/{pm_order_id}/cost-models")
+def order_cost_models(pm_order_id: str, _: User = Depends(current_user)) -> dict[str, Any]:
+    """Every cost model's estimate for one PM order (the lineage drawer): predicted bps and the average fill
+    price it implies, next to what the order realised."""
+    from simp.analytics.tca_models import compare, predict_run
+    from simp.data.lake.store import Lake
+
+    o = one("select run_id from pm_order where pm_order_id=:p", p=pm_order_id)
+    if not o:
+        raise HTTPException(404, "order not found")
+    r = one("select data_snapshot_hashes from run where run_id=:r", r=o["run_id"])
+    snap, note = _features_snapshot(r or {})
+    if not snap:
+        return {"available": False, "reason": "the run has no lake snapshot"}
+    preds, cards = predict_run(o["run_id"], snap, Lake().root)
+    row = preds.filter(pl.col("pm_order_id") == pm_order_id) if preds.height else preds
+    if row.height == 0:
+        return {"available": False, "reason": "no TCA row for this order (not executed)"}
+    x = row.row(0, named=True)
+    if not x["applicable"]:
+        return {
+            "available": False,
+            "reason": f"{x['main_strategy']} order: the models price continuous trading only",
+        }
+    if not x.get("has_daily", x.get("has_features")):
+        return {"available": False, "reason": "no daily inputs for this name and date"}
+    s = 1.0 if x["side"] == "BUY" else -1.0
+    arr = x.get("arrival_price")
+
+    def price(b: float | None) -> float | None:
+        return arr * (1 + s * b / 1e4) if arr and b is not None and math.isfinite(b) else None
+
+    by = {c["name"]: c for c in cards}
+    models = []
+    for n, c in by.items():
+        b = x.get(f"pred__{n}")
+        ok = b is not None and math.isfinite(b)
+        lab = ((c.get("scores") or {}).get("later days") or {}).get("MAE")
+        models.append(
+            {
+                "name": n,
+                "kind": c.get("kind"),
+                "role": c.get("role", "estimate"),
+                "needs_history": c.get("needs_history"),
+                "monotone_in_size": c.get("monotone_in_size"),
+                "lab_mae_bps": lab,
+                "predicted_bps": b if ok else None,
+                "predicted_price": price(b) if ok else None,
+                "error_vwap_bps": (b - x["vwap_cost_bps"])
+                if ok and x.get("vwap_cost_bps") is not None
+                else None,
+                "error_arrival_bps": (b - x["execution_bps"])
+                if ok and x.get("execution_bps") is not None
+                else None,
+            }
+        )
+    est = [m for m in models if m["role"] == "estimate" and m["predicted_bps"] is not None]
+    best_lab = min(
+        (m for m in est if m["monotone_in_size"] and m["lab_mae_bps"] is not None),
+        key=lambda m: m["lab_mae_bps"],
+        default=None,
+    )
+    closest = min(
+        (m for m in est if m["error_vwap_bps"] is not None),
+        key=lambda m: abs(m["error_vwap_bps"]),
+        default=None,
+    )
+    run_cmp = compare(preds, cards, top=0)
+    return clean_json(
+        {
+            "available": True,
+            "side": x["side"],
+            "arrival_price": arr,
+            "start_bucket": x["start_bucket"],
+            "realised": {"vwap_bps": x.get("vwap_cost_bps"), "arrival_bps": x.get("execution_bps")},
+            "has_history": x.get("has_history"),
+            "snapshot_note": note,
+            "best_lab_model": best_lab["name"] if best_lab else None,
+            "closest_model": closest["name"] if closest else None,
+            "run_best_model": run_cmp.get("best"),
+            "models": models,
+        }
+    )

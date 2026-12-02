@@ -427,7 +427,9 @@ def test_live_t2_replays_trades_plus_minute_bars(tmp_path) -> None:  # type: ign
 
 def test_t2_fetches_missing_bars_on_demand(tmp_path) -> None:  # type: ignore[no-untyped-def]
     """A T2 run on a live snapshot without bars fetches each session's missing (date, name)
-    pairs through the puller, caches them, replays them, and never fetches a pair twice."""
+    pairs through the puller, caches them, replays them, and never fetches a pair twice. Arrival
+    prices are set after the fetch, so the first run and its replay price alike; bars cached for
+    other names (by another run, or a prefetch) do not change the run."""
     from simp.data.lake.store import Lake
     from simp.data.market import load_market
     from simp.data.pull import pull_live, write_raw
@@ -444,34 +446,54 @@ def test_t2_fetches_missing_bars_on_demand(tmp_path) -> None:  # type: ignore[no
     snap = pull_live(lake, SMALL_START, SMALL_END, reuse_crsp=True)
 
     calls: list[int] = []
+    mid = [50.0]
 
     def fake_puller(needs: pl.DataFrame, staging, log) -> pl.DataFrame:  # type: ignore[no-untyped-def]
         calls.append(needs.height)
         rows = [
-            (int(r["listing_id"]), int(r["permno"]), r["date"], m, 50.0, 50.0, 1e6, 5)
+            (int(r["listing_id"]), int(r["permno"]), r["date"], m, mid[0], mid[0], 1e6, 5)
             for r in needs.iter_rows(named=True)
             for m in range(390)
         ]
         cols = ["ListingId", "permno", "Date", "Minute", "Mid", "Vwap", "Volume", "Trades"]
         return pl.DataFrame(rows, schema=cols, orient="row")
 
-    def run() -> tuple[BarCache, list]:  # type: ignore[type-arg]
+    def run() -> tuple[BarCache, list, list]:  # type: ignore[type-arg]
         md = load_market(snap, str(tmp_path))
         cache = BarCache(lake, lake.read(snap, "derived", "security_map"),
                          lake.read(snap, "bmll", "reference_listing"), puller=fake_puller)  # fmt: skip
         md.bar_loader = cache.loader(md)
         out = Engine(cfg(execution_model="T2"), md, "r1", bar_cache=cache).run()
-        return cache, out.fills
+        return cache, out.fills, out.trader_orders
 
-    cache, fills = run()
+    cache, fills, orders = run()
     t2 = [f for f in fills if f.fill_model == "T2_REPLAY"]
     assert calls and sum(calls) == len(cache.fetched()) and cache.used
     assert t2 and all(not f.ref_snapshot["flags"] for f in t2)
     assert all(f.ref_snapshot["interval_volume"] == 1e6 for f in t2)
+    # the first run's intraday orders arrive at the fetched bars' mid, not a price from before the fetch
+    intraday = [
+        t for t in orders if t.strategy in ("ALGO_VWAP", "ALGO_TWAP", "ALGO_POV", "ALGO_IS", "HIGH_TOUCH")
+    ]
+    assert intraday and all(t.arrival_price == 50.0 for t in intraday)
     n_calls = len(calls)
-    cache2, fills2 = run()  # same lake: everything is cached now
+    cache2, fills2, orders2 = run()  # same lake: everything is cached now
     assert len(calls) == n_calls and cache2.audit_hash() == cache.audit_hash()
     assert [(f.price, f.quantity) for f in fills2] == [(f.price, f.quantity) for f in fills]
+    arrivals = [(t.permno, t.strategy, t.arrival_price, t.params.get("limit")) for t in orders]
+    assert [(t.permno, t.strategy, t.arrival_price, t.params.get("limit")) for t in orders2] == arrivals
+
+    # another run caches bars, at another price, for every name this run trades that day but not intraday
+    other = BarCache(lake, lake.read(snap, "derived", "security_map"),
+                     lake.read(snap, "bmll", "reference_listing"), puller=fake_puller)  # fmt: skip
+    mine = {(t.start_ts.date(), t.permno) for t in intraday}
+    extra = {(t.start_ts.date(), t.permno) for t in orders} - mine
+    assert extra
+    mid[0] = 77.0
+    other.ensure(pl.DataFrame({"date": [d for d, _ in extra], "permno": [p for _, p in extra]}))
+    _, fills3, orders3 = run()
+    assert [(t.permno, t.strategy, t.arrival_price, t.params.get("limit")) for t in orders3] == arrivals
+    assert [(f.price, f.quantity) for f in fills3] == [(f.price, f.quantity) for f in fills]
 
 
 def test_live_source_never_picks_a_synthetic_snapshot(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]

@@ -1,6 +1,6 @@
 SIMP TCA target, BMLL Data Lab
 
-1. Upload 01_tca_target_from_l3.ipynb and tca_l3_plan.csv to the same folder.
+1. Upload 01_tca_target_from_l3_fast_v2.ipynb and tca_l3_plan.csv to the same folder.
 2. Open the notebook, Run -> Run All Cells.
 3. When the last cell prints "done: download this file", download simp_tca_target.zip
    (file browser, right-click -> Download).

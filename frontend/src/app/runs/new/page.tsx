@@ -17,6 +17,7 @@ export default function NewRun() {
   const router = useRouter();
   const presets = useQuery({ queryKey: ["presets"], queryFn: () => getJson("/presets") });
   const funds = useQuery({ queryKey: ["funds"], queryFn: () => getJson("/funds") });
+  const costModels = useQuery({ queryKey: ["cost-models"], queryFn: () => getJson<any>("/tca/cost-models") });
   const [step, setStep] = React.useState(0);
   const [cfg, setCfg] = React.useState<any>(null);
   const [busy, setBusy] = React.useState(false);
@@ -185,7 +186,7 @@ export default function NewRun() {
           <div className="space-y-4">
             <div className="grid gap-2 sm:grid-cols-4">
               {[["T0", "Close proxy, zero cost (handoff baseline)"], ["T1", "Daily BMLL data + impact models"], ["T2", "Tick replay against interval prints"], ["T3", "bmll2.simulation (Data Lab only)"]].map(([m, d]) => (
-                <button key={m} onClick={() => { set("execution_model", m); if (m === "T0" && cfg.fill) set("fill.model", "always"); }} className={cn("rounded-lg border p-3 text-left", cfg.execution_model === m ? "border-accent bg-accent/10" : "border-line hover:border-ink-3")}>
+                <button key={m} onClick={() => { set("execution_model", m); if (m === "T0" && cfg.fill) set("fill.model", "always"); if (m !== "T1" && m !== "T2" && cfg.cost?.model === "learned") set("cost.model", "formula"); }} className={cn("rounded-lg border p-3 text-left", cfg.execution_model === m ? "border-accent bg-accent/10" : "border-line hover:border-ink-3")}>
                   <div className="text-sm font-semibold">{m}</div>
                   <div className="mt-1 text-xs text-ink-2">{d}</div>
                 </button>
@@ -232,6 +233,14 @@ export default function NewRun() {
                   </div>
                 )}
               </div>
+            )}
+            {(cfg.execution_model === "T1" || cfg.execution_model === "T2") && (
+              <CostModelPicker
+                mode={cfg.execution_model}
+                cost={cfg.cost}
+                models={((costModels.data?.models ?? []) as any[]).filter((m) => m.name !== "simp_t1" && (m.role ?? "estimate") === "estimate")}
+                set={set}
+              />
             )}
             <div className="grid gap-4 sm:grid-cols-3">
               {(["Y", "kappa", "beta", "lam", "auction_cap", "t2_interval_cap"] as const).map((k) => (
@@ -310,4 +319,87 @@ function BooksEditor({ books, onChange }: { books: any[]; onChange: (b: any[]) =
       {err && <div className="mt-1 text-xs text-critical">{err}</div>}
     </div>
   );
+}
+
+/** What continuous orders are charged: SIMP's formula, or a learned pre-trade cost model (docs/tca-regression.md).
+ *  T1 charges the model's cost as the order's cost; T2 (hybrid) adds its cost beyond the half-spread to crossing
+ *  slices on top of the real minute prices. */
+function CostModelPicker({ mode, cost, models, set }: { mode: string; cost: any; models: any[]; set: (path: string, v: any) => void }) {
+  const t2 = mode === "T2";
+  const learned = cost?.model === "learned";
+  const pick = models.find((m) => m.name === cost?.learned);
+  const sorted = [...models].sort((a, b) => (a.scores?.["later days"]?.MAE ?? 1e9) - (b.scores?.["later days"]?.MAE ?? 1e9));
+  return (
+    <div className="space-y-3 rounded-lg border border-line p-3">
+      <div>
+        <div className="text-sm font-semibold">Cost model</div>
+        <div className="text-xs text-ink-2">
+          {t2
+            ? "T2 prices continuous orders (TWAP, VWAP, POV, IS, high touch) at the real minute mid and charges crossing slices the half-spread, nothing for size. A learned model adds its expected cost beyond the half-spread (walking deeper into the book) to those slices."
+            : "What T1 charges continuous orders (TWAP, VWAP, POV, IS, high touch)."}{" "}
+          Auction, principal and internal-cross orders keep their own models.
+        </div>
+      </div>
+      <div className="grid gap-2 sm:grid-cols-2">
+        {[
+          t2
+            ? ["formula", "Plain replay", "Real minute prices and half-spread only (T2 as before)"]
+            : ["formula", "SIMP formula", "½ spread + Y·σ·√(Q/ADV): the impact parameters below"],
+          [
+            "learned",
+            t2 ? "Replay + learned depth" : "Learned model",
+            t2
+              ? "Real minute prices, plus a model trained on 14M replayed orders for the cost beyond the touch; pinned when the run is submitted"
+              : "A model trained on 14M replayed orders and registered in the lake; pinned when the run is submitted",
+          ],
+        ].map(([m, l, d]) => (
+          <button
+            key={m}
+            disabled={m === "learned" && models.length === 0}
+            onClick={() => set("cost.model", m)}
+            className={cn("rounded-lg border p-3 text-left disabled:opacity-50", (cost?.model ?? "formula") === m ? "border-accent bg-accent/10" : "border-line hover:border-ink-3")}
+          >
+            <div className="text-sm font-semibold">{l}</div>
+            <div className="mt-1 text-xs text-ink-2">{m === "learned" && models.length === 0 ? "None registered: simp data register-tca-models" : d}</div>
+          </button>
+        ))}
+      </div>
+      {learned && (
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field label="Model" hint="newest registration of this name; Lab R² later days / unseen names">
+            <Select className="h-9 w-full" value={cost.learned} onChange={(e) => set("cost.learned", e.target.value)}>
+              {sorted.map((m) => {
+                const s = m.scores ?? {};
+                const any = isDaily(m) ? " · any date" : " · from 2026-03-16";
+                const mono = m.monotone_in_size === false ? " · not always rising with size" : "";
+                return (
+                  <option key={m.name} value={m.name}>
+                    {`${m.name} — R² ${(s["later days"]?.R2 ?? NaN).toFixed(2)} / ${(s["unseen names"]?.R2 ?? NaN).toFixed(2)}${any}${mono}`}
+                  </option>
+                );
+              })}
+            </Select>
+          </Field>
+          <Field label="Also charge T1's impact" hint="the models learned from replays without market-impact feedback, so they understate big orders">
+            <label className="flex h-9 items-center gap-2 text-sm">
+              <input type="checkbox" checked={!!cost.learned_add_t1_impact} onChange={(e) => set("cost.learned_add_t1_impact", e.target.checked)} />
+              add Y·σ·√(Q/ADV) on top
+            </label>
+          </Field>
+          <div className="text-xs text-ink-2">
+            {pick?.description}
+            {pick && !isDaily(pick) && (
+              <div className="mt-1 text-warn">
+                Reads the 30-minute history: orders before 2026-03-16 {t2 ? "stay plain replay" : "are charged the formula"} (flagged COST_MODEL_FALLBACK).
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function isDaily(m: any): boolean {
+  return m.inputs === "daily" || m.needs_history === false || String(m.name).endsWith("_daily");
 }

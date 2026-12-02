@@ -1,0 +1,36 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "simp-api-check",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": [
+        "run",
+        "uvicorn",
+        "simp.api.app:app",
+        "--port",
+        "8011"
+      ],
+      "env": {
+        "SIMP_DATA_SOURCE": "live"
+      },
+      "cwd": "backend",
+      "port": 8011
+    },
+    {
+      "name": "simp-web-check",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "next",
+        "dev",
+        "-p",
+        "3011"
+      ],
+      "env": {
+        "SIMP_API_URL": "http://127.0.0.1:8011"
+      },
+      "cwd": "frontend",
+      "port": 3011
+    }
+  ]
+}

@@ -26,5 +26,5 @@ frontend/playwright-report/
 !.env.example
 dump.rdb
 *.rdb
-/brag-output
+/brag-output-*
 /portfolio-assets

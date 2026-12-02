@@ -53,10 +53,34 @@ import numpy as np
 import pandas as pd
 
 pd.set_option("display.width", 160)
-D = pd.read_parquet(DATA)
+import pyarrow.parquet as pq
+
+COLS = ["permno", "date", "start_bucket", "side", "pct_adv30_plan", "pct_adv30", "adv30", "adv30_plan", "is_bps",
+        "crossing_bps", "drift_bps", "hist_stc_vol_bps", "hist_stc_spread_bps", "participation_stc",
+        "spread_over_vol", "is_over_vol", "has_stc_history", "beyond_depth_frac", "book_agree_share", "venue_share",
+        "wide_quotes", "arrival_spread_bps", "realised_spread_bps"]
+have = set(pq.ParquetFile(DATA).schema_arrow.names)
+D = pd.read_parquet(DATA, columns=[c for c in COLS if c in have])  # millions of rows: only what is used
 n0 = len(D)
+# data checks first (docs/tca-regression.md, "Checks"): a bad target shows here before any fit
+chk = {
+    "ticker-days": D.groupby(["permno", "date"]).ngroups, "names": D["permno"].nunique(), "days": D["date"].nunique(),
+    "has_stc_history": round(float(D["has_stc_history"].mean()), 3),
+    "book_agree_share (min)": round(float(D["book_agree_share"].min()), 3) if "book_agree_share" in D else None,
+    "venue_share (median)": round(float(D["venue_share"].median()), 3) if "venue_share" in D else "missing: target v1",
+    "adv30 plan / features (max |diff|)": round(float((D["adv30_plan"] / D["adv30"] - 1).abs().max()), 6)
+    if "adv30_plan" in D else None,
+}
+print(chk)
+print("share of orders past the visible book (> MAX_BEYOND), by size:",
+      D.assign(b=D["beyond_depth_frac"].fillna(0) > MAX_BEYOND).groupby("pct_adv30_plan")["b"].mean().round(3).to_dict())
 D = D[D["has_stc_history"] & (D["adv30"] > 0) & D["is_bps"].notna() & D["hist_stc_spread_bps"].notna()]
-D = D[D["beyond_depth_frac"].fillna(0) <= MAX_BEYOND].copy()
+D = D[D["beyond_depth_frac"].fillna(0) <= MAX_BEYOND]
+if "wide_quotes" not in D:  # a table built before the flag: the same rule as simp.data.stc_features.dataset
+    hs = D["hist_stc_spread_bps"]
+    D["wide_quotes"] = ((D["arrival_spread_bps"] > np.maximum(10 * hs, 100)) | (D["realised_spread_bps"] > np.maximum(5 * hs, 50)))
+print(f"dropped {int(D['wide_quotes'].sum()):,} orders on books with only far-off placeholder quotes")
+D = D[~D["wide_quotes"]].copy()
 D["date"] = pd.to_datetime(D["date"])
 D["sqrt_pct_adv30"] = np.sqrt(D["pct_adv30"])
 D["half_spread"] = D["hist_stc_spread_bps"] / 2
@@ -155,6 +179,30 @@ risk = D.groupby("vol_bin", observed=True).agg(
 risk["ratio"] = risk["drift_sd"] / risk["predicted_sd"]
 print(risk.round(3).to_string())
 print("ratio near 1: the historic start-to-close volatility is a calibrated risk forecast for a TWAP to the close")
+''')
+
+md(r'''
+## 5. What drives the cost here: spread and participation, not volatility
+
+The replay prices each child on the real visible book (no price impact), so its cost is the spread plus walking
+the book, which grows with the share of the volume the order takes while it works (`participation_stc`, which
+also captures the start time: a later start has less volume left). On the full table (Nov 2026) this form had
+test R² 0.32 against 0.03 for the square-root law, and the volatility term added nothing.
+''')
+code(r'''
+P = D["participation_stc"]
+for c, v in {"hs_sqrtp": D["half_spread"] * np.sqrt(P), "hs_p": D["half_spread"] * P, "hs_p2": D["half_spread"] * P ** 2,
+             "vol_sqrtp": D["hist_stc_vol_bps"] * np.sqrt(P)}.items():
+    D[c] = v
+train, test = D[D["date"] < cut], D[D["date"] >= cut]
+XS5 = ["half_spread", "hs_sqrtp", "hs_p", "hs_p2", "vol_sqrtp"]
+coefs, beta5 = ols(train, "crossing_bps", XS5)
+print(coefs.round(4).to_string())
+te5, pred5 = score(test, "crossing_bps", XS5, beta5)
+print("test ", {k: round(v, 4) for k, v in te5.items()})
+T5 = test.assign(pred=pred5)
+for by in ("pct_adv30_plan", "start_bucket"):
+    print(T5.groupby(by).agg(actual=("crossing_bps", "mean"), predicted=("pred", "mean")).round(2).T.to_string())
 ''')
 
 md(r'''

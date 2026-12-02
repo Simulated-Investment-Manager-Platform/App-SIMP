@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -88,7 +89,12 @@ BOOK_30M_METRICS = [
 # BMLL time-series keeps 30-minute (intraday) history from this date only; earlier requests fail with
 # 400 INVALID_DATE_RANGE. Days before it use the intraday volume curve for the time-of-day shape.
 INTRADAY_FROM = date(2025, 1, 1)
+# ...but only the volumes go back that far: the 30-minute book metrics (LiquidityAroundBBO, Spread, Midpoint
+# OHLC) are empty before this date (checked on the 2026 pull), so earlier days are pulled for volumes only.
+BOOK_FROM = date(2026, 3, 2)
+VOLUME_30M_METRICS = ["ExecutedVolume|Bid", "ExecutedVolume|Ask", "DeleteVolume|Bid", "DeleteVolume|Ask"]
 MAX_INTRADAY_FIELDS = 48  # BMLL rejects > 50 ("Maximum is 50 for intraday metrics"; fields = metric x suffix)
+BUCKET_STAMP_IS_END = 1  # BMLL's 30-minute rows are stamped with the bucket's end (see _bucket)
 
 # SDK output name -> SIMP lake contract name (first match wins).
 RENAME = {
@@ -436,9 +442,10 @@ def fill_behaviour(listing_ids: list[int], start: date, end: date) -> pd.DataFra
 
 
 def _bucket(df: pd.DataFrame) -> pd.Series:
-    """30-minute bucket 0..12 of the regular session (09:30 New York = 0) from the row timestamp.
-    BMLL may stamp a bucket by its start or its end: if no row starts at 09:30 but one starts at
-    10:00, the stamps are bucket ends and are shifted back by one bucket."""
+    """30-minute bucket 0..12 of the regular session (09:30-10:00 New York = 0) from the row timestamp.
+    BMLL stamps a bucket by its END: checked on the 2026 pull, the row stamped 09:30 is the pre-open
+    (0.4% of the day's volume, no midpoints), the one stamped 10:00 the opening half hour (the volume
+    peak), and 16:00 is 15:30-16:00. So bucket = (minutes after 09:30 of the stamp) / 30 - 1."""
     dt = [c for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
     tcol = next((c for c in dt if c != "Date"), None) or next(
         (c for c in df.columns if "time" in c.lower() and c != "Date"), None
@@ -451,19 +458,20 @@ def _bucket(df: pd.DataFrame) -> pd.Series:
     ts = ts.dt.tz_localize("UTC") if ts.dt.tz is None else ts
     ny = ts.dt.tz_convert("America/New_York")
     mins = ny.dt.hour * 60 + ny.dt.minute - (9 * 60 + 30)
-    b = (mins // 30).astype("int64")
-    if not (mins == 0).any() and (mins == 30).any():
-        b = b - 1
+    b = (mins // 30 - BUCKET_STAMP_IS_END).astype("int64")
     df["Date"] = ny.dt.tz_localize(None).dt.normalize()  # the New York session date of the bucket
     return b
 
 
-def book_30m(listing_ids: list[int], start: date, end: date) -> pd.DataFrame:
+def book_30m(
+    listing_ids: list[int], start: date, end: date, metrics: list[str] | None = None
+) -> pd.DataFrame:
     """Execution volume, cancellations, depth at the touch and spread in ticks per 30-minute bucket
-    (time-of-day shape of the fill model) -> ``book_30m.parquet``."""
+    (time-of-day shape of the fill model) -> ``book_30m.parquet``. ``metrics``: a subset of
+    BOOK_30M_METRICS (default: all of them)."""
     import bmll
 
-    keep = _wanted(listing_ids[0], "30M", BOOK_30M_METRICS)
+    keep = _wanted(listing_ids[0], "30M", metrics or BOOK_30M_METRICS)
     if not keep:
         raise SystemExit("none of the 30-minute book metrics are available for this account")
     # A base metric returns all of its suffixes (LiquidityAroundBBO alone has 48 at 30M), and BMLL
@@ -488,7 +496,25 @@ def book_30m(listing_ids: list[int], start: date, end: date) -> pd.DataFrame:
             out = part if out is None else out.merge(part, on=key, how="outer")
         return out
 
-    return _batched("book_30m", listing_ids, 10, fetch, tag=f"{sorted(keep)}{start}{end}")
+    # v2: bucket stamps read as ends (v1 chunks were one bucket late and lost 15:30-16:00)
+    return _batched("book_30m", listing_ids, 10, fetch, tag=f"{sorted(keep)}{start}{end}v2")
+
+
+def book_30m_split(listing_ids: list[int], start: date, end: date) -> pd.DataFrame:
+    """``book_30m`` over [start, end]: volumes only before BOOK_FROM (BMLL has no 30-minute book metrics
+    there, and the empty book fields are most of the query), every metric from BOOK_FROM."""
+    parts = []
+    if start < BOOK_FROM:
+        e_vol = min(end, BOOK_FROM - timedelta(days=1))
+        print(f"fill: 30-minute volumes only, {start} to {e_vol} (no 30-minute book metrics before {BOOK_FROM})",
+              flush=True)
+        parts.append(book_30m(listing_ids, start, e_vol, VOLUME_30M_METRICS))
+    if end >= BOOK_FROM:
+        s_book = max(start, BOOK_FROM)
+        print(f"fill: 30-minute book metrics and volumes, {s_book} to {end}", flush=True)
+        parts.append(book_30m(listing_ids, s_book, end))
+    cols = list(dict.fromkeys(c for p in reversed(parts) for c in p.columns))
+    return pd.concat([p.reindex(columns=cols) for p in parts], ignore_index=True)
 
 
 def _field_groups(bases: list[str], have: set[str], cap: int) -> list[list[str]]:
@@ -668,9 +694,99 @@ def lab_job_spec(kind: str, dates: list[date], listing_ids: list[int], storage_u
     }
 
 
+def _guard_range(out: Path, spec_name: str, start: str, end: str, what: str) -> None:
+    """Saved batches are keyed by listings (and fields), not always by dates: a pull into a folder that
+    holds another date range would reuse batches that stop at the old end and fetch nothing new. Refuse."""
+    f = out / spec_name
+    if not f.exists():
+        return
+    old = json.loads(f.read_text())
+    if (old.get("start"), old.get("end")) != (start, end):
+        raise SystemExit(
+            f"{out} holds the {what} pull for {old.get('start')} to {old.get('end')}, not {start} to {end}. "
+            "Its saved batches would be reused and the new dates silently missed. Pull the new dates into a "
+            f"new folder (--out ../../../lake_staging/bmll_ext) and merge it: puller.py --merge <that folder> "
+            f"--out {out}"
+        )
+
+
+def _merge_frames(base: pd.DataFrame, new: pd.DataFrame, key: list[str]) -> pd.DataFrame:
+    cols = list(dict.fromkeys(list(base.columns) + list(new.columns)))
+    both = pd.concat([base.reindex(columns=cols), new.reindex(columns=cols)], ignore_index=True)
+    return both.drop_duplicates(key, keep="last") if key else both.drop_duplicates()
+
+
+def merge_pull(src: Path, dst: Path) -> None:
+    """Fold a pull of later dates (``src``) into ``dst``: rows of ``src`` replace ``dst``'s for the same
+    listing and date. The originals are kept in ``dst/_before_merge``."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    keep = dst / "_before_merge"
+    keep.mkdir(exist_ok=True)
+    keys = {
+        "reference_listing.parquet": ["ListingId", "ValidFrom"],  # one row per listing and validity start
+        "daily_analytics.parquet": ["ListingId", "Date"],
+        "fill_behaviour.parquet": ["ListingId", "Date"],
+        "book_30m.parquet": ["ListingId", "Date", "Bucket"],
+    }
+    for name, key in keys.items():
+        a_, b_ = dst / name, src / name
+        if not b_.exists():
+            continue
+        new = pd.read_parquet(b_)
+        key = [k for k in key if k in new.columns]
+        if a_.exists():
+            shutil.copy2(a_, keep / name)
+            merged = _merge_frames(pd.read_parquet(a_), new, key)
+        else:
+            merged = new
+        merged.to_parquet(a_.with_suffix(".tmp"))
+        a_.with_suffix(".tmp").replace(a_)
+        print(f"merge {name}: {len(merged):,} rows", flush=True)
+    # classified trades (~35M rows): stream the old rows outside the new dates, then the new ones
+    a_, b_ = dst / "classified_trades.parquet", src / "classified_trades.parquet"
+    if b_.exists():
+        new_dates = pq.read_table(b_, columns=["Date"]).column("Date").to_pandas()
+        lo, hi = pd.Timestamp(new_dates.min()), pd.Timestamp(new_dates.max())
+        tmp = a_.with_suffix(".tmp")
+        writer, rows = None, 0
+        sources = ([pq.ParquetFile(a_)] if a_.exists() else []) + [pq.ParquetFile(b_)]
+        for k, pf in enumerate(sources):
+            old_file = a_.exists() and k == 0
+            for g in range(pf.num_row_groups):
+                t = pf.read_row_group(g)
+                if old_file:
+                    d = pd.to_datetime(t.column("Date").to_pandas())
+                    t = t.filter(pa.array(~((d >= lo) & (d <= hi)).to_numpy()))
+                if writer is None:
+                    writer = pq.ParquetWriter(tmp, t.schema)
+                writer.write_table(t.cast(writer.schema))
+                rows += t.num_rows
+        if writer is not None:
+            writer.close()
+            if a_.exists():
+                shutil.copy2(a_, keep / a_.name)
+            tmp.replace(a_)
+        print(f"merge classified_trades.parquet: {rows:,} rows", flush=True)
+    for spec in ("pull_spec.json", "fill_spec.json"):
+        old = json.loads((dst / spec).read_text()) if (dst / spec).exists() else {}
+        new = json.loads((src / spec).read_text()) if (src / spec).exists() else {}
+        if old or new:
+            merged = {**old, **new}
+            merged["start"] = min(x for x in (old.get("start"), new.get("start")) if x)
+            merged["end"] = max(x for x in (old.get("end"), new.get("end")) if x)
+            if (dst / spec).exists():
+                shutil.copy2(dst / spec, keep / spec)
+            (dst / spec).write_text(json.dumps(merged))
+    print(f"merged {src} into {dst} (originals in {keep})", flush=True)
+    print(f"next: uv run simp data register-bmll {dst}  (from backend)", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check-auth", action="store_true", help="only test the BMLL login, then exit")
+    ap.add_argument("--merge", help="fold the pull in this folder (later dates) into --out, then exit")
     ap.add_argument("--isins", help="CSV from `simp data export-isins` (column isin)")
     ap.add_argument("--start")
     ap.add_argument("--end")
@@ -684,6 +800,11 @@ def main() -> None:
     )
     ap.add_argument("--fill-30m", action="store_true", help="with --fill: also pull the 30-minute book metrics")
     a = ap.parse_args()
+    if a.merge:
+        if not a.out:
+            ap.error("--merge needs --out (the folder to merge into)")
+        merge_pull(Path(a.merge), Path(a.out))
+        return
     login()
     if a.check_auth:
         return
@@ -702,6 +823,16 @@ def main() -> None:
         if not (a.start and a.end and a.out):
             ap.error("--fill needs --start, --end and --out (the folder of an earlier full pull)")
         out = Path(a.out)
+        if not (out / "fill_spec.json").exists() and (out / "fill_behaviour.parquet").exists():
+            # a fill pull from before fill_spec.json: its dates are the file's
+            d = pd.read_parquet(out / "fill_behaviour.parquet", columns=["Date"])["Date"]
+            lo, hi = pd.Timestamp(d.min()).date(), pd.Timestamp(d.max()).date()
+            near = abs((lo - date.fromisoformat(a.start)).days) <= 5 and abs((hi - date.fromisoformat(a.end)).days) <= 5
+            # first/last trading days can sit a few days inside the requested range
+            (out / "fill_spec.json").write_text(
+                json.dumps({"start": a.start, "end": a.end} if near else {"start": str(lo), "end": str(hi)})
+            )
+        _guard_range(out, "fill_spec.json", a.start, a.end, "fill")
         CHUNKS = out / "_chunks"
         CHUNKS.mkdir(parents=True, exist_ok=True)
         ref = pd.read_parquet(out / "reference_listing.parquet")
@@ -719,16 +850,17 @@ def main() -> None:
                 print(f"fill: no 30-minute book metrics before {INTRADAY_FROM} (BMLL); skipped", flush=True)
                 print("next: uv run simp data register-bmll <out> --only fill_behaviour", flush=True)
                 return
-            print(f"fill: 30-minute book metrics from {s30} (BMLL keeps intraday history from 2025)", flush=True)
-            bk = book_30m(lids, s30, e)
+            bk = book_30m_split(lids, s30, e)
             bk.to_parquet(out / "book_30m.parquet")
             print(f"book_30m: {len(bk):,} rows", flush=True)
+        (out / "fill_spec.json").write_text(json.dumps({"start": a.start, "end": a.end}))
         print("next: uv run simp data register-bmll <out> --only fill_behaviour --only book_30m", flush=True)
         return
     if not (a.isins and a.start and a.end and a.out):
         ap.error("--isins, --start, --end and --out are required")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    _guard_range(out, "pull_spec.json", a.start, a.end, "daily")
     CHUNKS = out / "_chunks"
     CHUNKS.mkdir(exist_ok=True)
     s, e = date.fromisoformat(a.start), date.fromisoformat(a.end)

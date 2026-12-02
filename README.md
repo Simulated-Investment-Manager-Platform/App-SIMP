@@ -28,6 +28,7 @@ docker-compose.yml   Postgres 16, Redis 7, API, workers, web
 
 ```bash
 # backend
+brew install libomp                          # macOS only: OpenMP for LightGBM / XGBoost (TCA cost models)
 cd backend
 uv sync --all-extras
 export SIMP_DATABASE_URL=postgresql+psycopg://simp:simp@127.0.0.1:5432/simp

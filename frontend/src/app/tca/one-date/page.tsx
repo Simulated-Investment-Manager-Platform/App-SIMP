@@ -4,6 +4,7 @@ import { parseAsString, useQueryState } from "nuqs";
 import * as React from "react";
 
 import { CostScatter } from "@/components/charts";
+import { ZoomableCharts } from "@/components/charts/EChart";
 import { type Col, DataTable } from "@/components/DataTable";
 import { LineageDrawer } from "@/components/Lineage";
 import { RunScope } from "@/components/RunPicker";
@@ -14,7 +15,11 @@ import { bps, num, pct, px, usd } from "@/lib/format";
 export default function OneDatePage() {
   return (
     <RunScope title="One rebalance date, end to end" subtitle="Auction price, volume, imbalance, ADV, spread and VWAP per order; repriced three ways; sized as % ADV and % auction.">
-      {(runId) => <OneDate runId={runId} />}
+      {(runId) => (
+        <ZoomableCharts>
+          <OneDate runId={runId} />
+        </ZoomableCharts>
+      )}
     </RunScope>
   );
 }

@@ -129,13 +129,18 @@ def _latest(lake: Lake, source: str, dataset: str) -> pl.DataFrame | None:
 CRSP_DATASETS = ["dsf_v2", "stksecurityinfohist", "stkdistributions", "stkdelists", "dsp500list_v2", "dsp500"]
 
 
-def pull_crsp_only(lake: Lake, start: date, end: date) -> dict[str, int]:
+def pull_crsp_only(lake: Lake, start: date, end: date) -> dict[str, object]:
     """Step 1 of a live pull: CRSP from WRDS into the lake (needed to build the ISIN list for BMLL)."""
     from simp.data.crsp.wrds_loader import pull_crsp
 
     crsp = pull_crsp(start, end)
     write_raw(lake, crsp, "CRSP", {"start": str(start), "end": str(end)}, "wrds-ciz")
-    return {f"{s}/{d}": df.height for (s, d), df in crsp.items()}
+    out: dict[str, object] = {f"{s}/{d}": df.height for (s, d), df in crsp.items()}
+    dsf = crsp.get(("crsp", "dsf_v2"))
+    if dsf is not None and dsf.height and "dlycaldt" in dsf.columns:
+        # WRDS publishes CRSP with a lag: the last date it had is the end of every later pull
+        out["crsp_last_date"] = str(dsf["dlycaldt"].max())
+    return out
 
 
 def pull_live(lake: Lake, start: date, end: date, *, reuse_crsp: bool = False) -> str:

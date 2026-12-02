@@ -104,6 +104,13 @@ def test_lineage_and_orders(client, run_id) -> None:  # type: ignore[no-untyped-
     pm = page["rows"][0]["pm_order_id"]
     lin = client.get(f"/api/orders/{pm}/lineage").json()
     assert lin["trader_orders"] and lin["fills"] and lin["timeline"][0]["kind"] == "decision"
+    # each fill's cost and the order's execution summary (the fill callout and the order page)
+    x = lin["execution"]
+    assert x["executed"] == pytest.approx(sum(f["quantity"] for f in lin["fills"]))
+    assert x["executed"] + x["unexecuted"] >= x["ordered"] - 1e-6 and x["legs"]
+    c = lin["fills"][0]["cost"]
+    assert c["fill_no"] == 1 and set(c["benchmarks"]) >= {"mid", "arrival", "decision", "close"}
+    assert any(e.get("fill_id") == lin["fills"][0]["fill_id"] for e in lin["timeline"])
     for lvl in ("trader", "child", "fill"):
         assert client.get(f"/api/runs/{run_id}/orders", params={"level": lvl, "limit": 3}).status_code == 200
 
@@ -118,6 +125,26 @@ def test_tca_endpoints(client, run_id) -> None:  # type: ignore[no-untyped-def]
         )
     assert client.get(f"/api/runs/{run_id}/tca/heatmap").json()["cells"]
     assert client.get(f"/api/runs/{run_id}/tca/methods").json()["methods"]
+
+
+def test_cost_models_against_realised(client, run_id) -> None:  # type: ignore[no-untyped-def]
+    assert any(m["name"] == "simp_t1" for m in client.get("/api/tca/cost-models").json()["models"])
+    r = client.get(f"/api/runs/{run_id}/tca/cost-models").json()
+    assert r["available"], r
+    assert r["orders"] > 0 and r["compared"] + r["not_continuous"] + r["no_inputs"] <= r["orders"]
+    if r["compared"]:
+        t1 = next(m for m in r["models"] if m["name"] == "simp_t1")
+        assert t1["predicted_bps"] is not None and t1["mae_bps"] >= 0 and r["best"]
+    # one order, for the lineage drawer
+    pm = client.get(f"/api/runs/{run_id}/orders", params={"level": "pm", "limit": 50}).json()
+    ids = [x["pm_order_id"] for x in pm["rows"]][:5]
+    assert ids
+    for pid in ids:
+        o = client.get(f"/api/orders/{pid}/cost-models")
+        assert o.status_code == 200 and "available" in o.json()
+        if o.json()["available"]:
+            assert any(m["name"] == "simp_t1" and m["predicted_bps"] is not None for m in o.json()["models"])
+    assert client.get("/api/orders/nope/cost-models").status_code == 404
 
 
 def test_exports_refuse_raw_and_watermark(client, run_id) -> None:  # type: ignore[no-untyped-def]
