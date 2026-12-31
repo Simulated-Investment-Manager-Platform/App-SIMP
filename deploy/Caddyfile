@@ -1,0 +1,13 @@
+# HTTPS certificates are fetched and renewed automatically for SIMP_API_HOST.
+{$SIMP_API_HOST} {
+	encode zstd gzip
+
+	# Only the API is public. /docs and everything else on the backend stays hidden.
+	@api path /api/* /health
+	handle @api {
+		reverse_proxy api:8000
+	}
+	handle {
+		respond "Not found" 404
+	}
+}

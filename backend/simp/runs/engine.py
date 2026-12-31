@@ -362,6 +362,7 @@ class Engine:
         for sl in (self.sleeves or {}).values():
             if sl.pos[j]:
                 sl.cash += sl.pos[j] * per_share
+                sl.income_today += sl.pos[j] * per_share
 
     def _split_sleeves(self, i: int, j: int, factor: float) -> None:
         """Rescale each book's shares; the fund keeps whole shares of the net position, so the books
@@ -388,6 +389,7 @@ class Engine:
             sl.pos[j] = w
             if x != w and math.isfinite(px):
                 sl.cash += (x - w) * px
+                sl.resize(j, x, w, px)
 
     def _net(self, i: int, orders: list[PmOrder], remaining: dict[str, float]) -> list[TraderOrder]:
         """Net opposite-side PM orders on the same security (flows vs rebalance) by crossing
@@ -699,6 +701,7 @@ class Engine:
             pm.filled_qty += f.quantity / pm.quantity_adjustment_factor
             if self.sleeves is not None:
                 sl = self.sleeves[str(pm.book_id)]
+                sl.trade(j, q, f.price)
                 sl.pos[j] += q
                 sl.cash -= q * f.price + costs
                 sl.costs_today += costs
@@ -840,6 +843,9 @@ class Engine:
                     borrow=sl.borrow_today,
                     trading_cost=sl.costs_today,
                     turnover=sl.turnover_today,
+                    realised=sl.realised_today,
+                    unrealised=sl.unrealised(c),
+                    income=sl.income_today,
                 )
             )
             self.book_pos[b].append((i, idx, sl.pos[idx].copy()))
@@ -866,6 +872,7 @@ class Engine:
             self.ledger.delisting(close_ts(day), int(j), permno, qty, px, f"DL:{permno}:{dl[0]}")
             self.pos[j] = 0.0
             for sl in (self.sleeves or {}).values():
+                sl.exit(j, px)
                 sl.cash += sl.pos[j] * px
                 sl.pos[j] = 0.0
             proceeds += qty * px
@@ -894,6 +901,7 @@ class Engine:
                     continue
                 px = float(hist[last[-1]]) * (1.0 + (dl[1] or 0.0))
                 for sl in self.sleeves.values():
+                    sl.exit(int(j), px)
                     sl.cash += sl.pos[j] * px
                     sl.pos[j] = 0.0
         return proceeds
@@ -927,6 +935,8 @@ class Engine:
             day = md.sessions[i]
             self._income = 0.0
             self._trade_costs = 0.0
+            for sl in (self.sleeves or {}).values():  # before pre-open: dividends and splits book today
+                sl.realised_today = sl.income_today = 0.0
             structlog.contextvars.bind_contextvars(session=str(day))
             if i == self.i0:
                 ts = ny_ts(day, time(8, 0))

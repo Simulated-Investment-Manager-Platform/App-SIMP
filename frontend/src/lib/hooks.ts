@@ -9,6 +9,16 @@ export function useMe() {
   return useQuery({ queryKey: ["me"], queryFn: async () => unwrap(await api.GET("/api/me")) });
 }
 
+const RANK: Record<string, number> = { viewer: 0, researcher: 1, admin: 2 };
+
+/** What the current user may do. The API enforces the same rules; this only hides controls that would be refused. */
+export function useAccess() {
+  const me = useMe().data;
+  const rank = me ? (RANK[me.role] ?? -1) : -1;
+  const guest = me?.auth_mode === "public" && me.username === "guest";
+  return { ready: !!me, guest, canExport: !!me && !guest, canEdit: rank >= RANK.researcher, isAdmin: rank >= RANK.admin };
+}
+
 export function useRuns(params: { fund_id?: string; status?: string; study_id?: string } = {}, refetch?: number) {
   return useQuery({
     queryKey: ["runs", params],

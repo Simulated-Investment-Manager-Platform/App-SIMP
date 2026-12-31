@@ -30,8 +30,12 @@ def test_configs_validate_and_old_hashes_hold() -> None:
         "active_low_vol",
         "active_130_30",
         "multi_pm_platform",
+        "multi_pm_sector_neutral",
     ):
         _cfg(name)
+    with pytest.raises(ValueError, match="signal books only"):
+        BookConfig(source="index", signal=None, sector_neutral=True)
+    assert '"sector_neutral"' not in _cfg("multi_pm_platform").canonical_json()
     with pytest.raises(ValueError, match="one book"):
         RunConfig(strategy="active_book")
     with pytest.raises(ValueError, match="sum to 1"):
@@ -87,11 +91,70 @@ def test_construction_shapes_and_no_look_ahead(md) -> None:  # type: ignore[no-u
     assert np.array_equal(again.weights, tilt.weights)
 
 
+def test_new_signals(md) -> None:  # type: ignore[no-untyped-def]
+    import dataclasses
+
+    from simp.strategies.books.construct import benchmark_weights, signal
+
+    i = md.D - 40
+    h, _ = signal(md, i, "high_52w", 252, 0)
+    ok = np.isfinite(h)
+    assert ok.sum() > 100 and (h[ok] > 0).all() and (h[ok] <= 1.0 + 1e-12).all() and (h[ok] == 1.0).any()
+    lb, _ = signal(md, i, "low_beta", 252, 0)
+    r = np.nan_to_num(md.ret[max(0, i - 251) : i + 1], nan=0.0)
+    m = r @ benchmark_weights(md, i)
+    j = int(np.flatnonzero(np.isfinite(lb))[0])
+    assert -lb[j] == pytest.approx(np.polyfit(m, r[:, j], 1)[0], rel=1e-9)
+    future = md.ret.copy()
+    future[i + 1 :] = 0.5
+    md2 = dataclasses.replace(md, ret=future)
+    for kind in ("high_52w", "low_beta"):
+        assert np.array_equal(signal(md2, i, kind, 252, 0)[0], signal(md, i, kind, 252, 0)[0], equal_nan=True)
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"signal": "high_52w", "te_target_bps": 250},
+        {"signal": "low_beta", "construction": "top"},
+        {"signal": "momentum", "construction": "long_short", "gross_long": 1.3, "gross_short": 0.3},
+        {"signal": "reversal", "construction": "long_short", "gross_long": 1.0, "gross_short": 1.0},
+    ],
+)
+def test_sector_neutral_books_hold_index_sector_weights(md, kw) -> None:  # type: ignore[no-untyped-def]
+    from simp.strategies.books.construct import benchmark_weights, build, sector_codes
+
+    i = md.D - 40
+    u = md.member[i] & np.isfinite(md.prc[i])
+    book = BookConfig(sector_neutral=True, **kw)
+    w = build(md, i, book, u).weights
+    sec, names = sector_codes(md)
+    assert len(names) > 5
+    b = np.where(u, benchmark_weights(md, i), 0.0)
+    b /= b.sum()
+    net = book.gross_long - book.gross_short
+    for g in np.unique(sec[u]):
+        assert w[sec == g].sum() == pytest.approx(net * b[sec == g].sum(), abs=1e-9)
+    if book.construction == "long_short":
+        assert w[w > 0].sum() == pytest.approx(book.gross_long) and w[w < 0].sum() == pytest.approx(
+            -book.gross_short
+        )
+    plain = build(md, i, BookConfig(**kw), u).weights  # without neutrality the sectors drift
+    gap = max(abs(plain[sec == g].sum() - net * b[sec == g].sum()) for g in np.unique(sec[u]))
+    assert gap > 1e-3
+
+
 # --------------------------------------------------------------------------- engine runs
 @pytest.fixture(scope="module")
 def runs(md):  # type: ignore[no-untyped-def]
     out = {}
-    for name in ("index_via_books", "active_momentum", "active_reversal_ls", "multi_pm_platform"):
+    for name in (
+        "index_via_books",
+        "active_momentum",
+        "active_reversal_ls",
+        "multi_pm_platform",
+        "multi_pm_sector_neutral",
+    ):
         cfg = _cfg(name)
         out[name] = (cfg, Engine(cfg, md, "01BK" + name.upper()[:12]).run())
     return out
@@ -132,6 +195,41 @@ def test_multi_book_shares_one_desk(runs) -> None:  # type: ignore[no-untyped-de
     book_of = {o.pm_order_id: o.book_id for o in out.pm_orders}
     crossed = {book_of[f.pm_order_id] for f in out.fills if f.fill_model == "NETTING_CROSS"}
     assert len(crossed) >= 2, "opposite orders from different books cross internally"
+
+
+@pytest.mark.parametrize("name", ["multi_pm_platform", "multi_pm_sector_neutral"])
+def test_book_pnl_splits_into_realised_unrealised_and_costs(runs, name) -> None:  # type: ignore[no-untyped-def]
+    cfg, out = runs[name]
+    for b in cfg.books:
+        prev_nav, prev_u = b.aum_share * cfg.initial_aum, 0.0
+        for x in out.books[b.book_id]:
+            net = x["nav"] - prev_nav - x["flow"]
+            parts = x["realised"] + x["unrealised"] - prev_u + x["income"]
+            parts -= x["trading_cost"] + x["fees"] + x["borrow"]
+            assert parts == pytest.approx(net, abs=0.01), (b.book_id, x["date"])
+            prev_nav, prev_u = x["nav"], x["unrealised"]
+    assert any(x["realised"] != 0 for x in out.books[cfg.books[1].book_id])
+
+
+def test_sector_neutral_pods_share_one_desk(md, runs) -> None:  # type: ignore[no-untyped-def]
+    from simp.analytics.books import book_reports
+    from simp.analytics.tca import build_tca
+
+    cfg, out = runs["multi_pm_sector_neutral"]
+    assert set(out.books) == {"CORE", "REV_SN", "H52_SN", "MOM_SN", "BAB_SN"}
+    last = {b: rows[-1]["nav"] for b, rows in out.books.items()}
+    assert sum(last.values()) == pytest.approx(out.nav[-1].nav, abs=0.05)
+    book_of = {o.pm_order_id: o.book_id for o in out.pm_orders}
+    crossed = {book_of[f.pm_order_id] for f in out.fills if f.fill_model == "NETTING_CROSS"}
+    assert {"REV_SN", "MOM_SN"} <= crossed, "the two 130/30 pods trade against each other"
+    assert max(r["short_value"] for r in out.books["REV_SN"]) > 0.2 * out.books["REV_SN"][0]["nav"]
+    rules = {t.params.get("rule") for t in out.trader_orders}
+    assert rules & {"fast-alpha-small", "fast-alpha-large"} and "medium-vwap" in rules
+    tca, _ = build_tca(out, md, cfg.cost, str(cfg.timing.rule))
+    rep = {b["book_id"]: b for b in book_reports(cfg, md, out, None, tca)["books"]}
+    for bid in ("H52_SN", "BAB_SN"):  # long-only pods: sector weights stay near the index's
+        sec = [x for x in rep[bid]["attribution"]["by_sector"] if x["sector"] != "CASH"]
+        assert max(abs(x["avg_active_weight"]) for x in sec) < 0.01
 
 
 def test_paper_portfolio_fills_at_decision_prices(md, runs) -> None:  # type: ignore[no-untyped-def]

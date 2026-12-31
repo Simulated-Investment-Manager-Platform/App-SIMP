@@ -7,14 +7,16 @@ import * as React from "react";
 import { toast } from "sonner";
 
 import { MovingBorderButton } from "@/components/aceternity";
-import { Button, Card, ErrorBox, Field, Input, Select, Skeleton } from "@/components/ui";
+import { Button, Card, Empty, ErrorBox, Field, Input, Select, Skeleton } from "@/components/ui";
 import { getJson, sendJson } from "@/lib/api/client";
 import { cn } from "@/lib/cn";
+import { useAccess } from "@/lib/hooks";
 
 const STEPS = ["Fund", "Window", "Timing rule", "Flows", "Desk policy", "Execution model", "Review"] as const;
 
 export default function NewRun() {
   const router = useRouter();
+  const access = useAccess();
   const presets = useQuery({ queryKey: ["presets"], queryFn: () => getJson("/presets") });
   const funds = useQuery({ queryKey: ["funds"], queryFn: () => getJson("/funds") });
   const costModels = useQuery({ queryKey: ["cost-models"], queryFn: () => getJson<any>("/tca/cost-models") });
@@ -25,6 +27,8 @@ export default function NewRun() {
     if (presets.data && !cfg) setCfg(presets.data.presets.index_t1_flows);
   }, [presets.data, cfg]);
   const check = useQuery({ queryKey: ["check", cfg], enabled: !!cfg && step === STEPS.length - 1, queryFn: () => sendJson("POST", "/runs/check", cfg) });
+  if (access.ready && !access.canEdit)
+    return <Empty title="Starting runs needs an account" detail="Everyone can browse the finished runs. Only team members can start new ones." action="Browse runs" href="/runs" />;
   if (!cfg || !presets.data) return <Skeleton className="h-96" />;
   const set = (path: string, v: any) =>
     setCfg((c: any) => {
@@ -298,7 +302,7 @@ function BooksEditor({ books, onChange }: { books: any[]; onChange: (b: any[]) =
     <div className="sm:col-span-2">
       <Field
         label="PM books"
-        hint="source: index | file | signal (reversal, momentum, low_vol) · construction: tilt | top | long_short · gross_long / gross_short · instruction, urgency, alpha_half_life_days · aum_share (multi_book, sums to 1)"
+        hint="source: index | file | signal (reversal, momentum, low_vol, high_52w, low_beta) · construction: tilt | top | long_short · sector_neutral · gross_long / gross_short · instruction, urgency, alpha_half_life_days · aum_share (multi_book, sums to 1)"
       >
         <textarea
           className="h-56 w-full rounded-md border border-line bg-raised p-2 font-mono text-[11px] text-ink"

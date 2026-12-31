@@ -28,6 +28,10 @@ class DataMissingError(SimpError):
     """A required lake partition or manifest does not exist."""
 
 
+class QuotaReachedError(DataMissingError):
+    """BMLL refused a fetch because the account's usage quota is used up."""
+
+
 class MissingPriceError(SimpError):
     pass
 

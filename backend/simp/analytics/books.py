@@ -278,6 +278,9 @@ def book_daily_rows(run_id: str, out: EngineOutput, paper: EngineOutput | None) 
                     borrow_usd=x["borrow"],
                     trading_cost_usd=x["trading_cost"],
                     turnover_usd=x["turnover"],
+                    realised_pnl_usd=x.get("realised"),
+                    unrealised_pnl_usd=x.get("unrealised"),
+                    income_usd=x.get("income"),
                 )
             )
     return rows

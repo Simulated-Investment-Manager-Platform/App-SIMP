@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -15,12 +17,23 @@ from simp.logging import configure_logging
 from simp.settings import get_settings
 
 
+def _warm_up() -> None:
+    """Load the market data at start-up, so the first visitor does not wait for it."""
+    try:
+        market.market_data()
+    except Exception:  # noqa: BLE001 - the site still works; the first request reports the problem
+        structlog.get_logger(__name__).exception("market data warm-up failed")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     configure_logging()
+    get_settings().check_safe_to_serve()
     from simp.db.seed import seed_reference
 
     seed_reference()
+    if get_settings().auth_mode != "dev":
+        threading.Thread(target=_warm_up, daemon=True).start()
     yield
 
 

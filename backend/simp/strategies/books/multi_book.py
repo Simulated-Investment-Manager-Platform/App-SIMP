@@ -13,6 +13,7 @@ other's auction impact; the fund's cash check scales every book's buys together.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +30,11 @@ if TYPE_CHECKING:
 
 @dataclass
 class Sleeve:
+    """A book's sub-ledger. ``cost`` is the signed cost basis of each position at average cost
+    (USD; negative for shorts), so realised P&L books on every trade that reduces a position and
+    unrealised P&L is market value minus cost. Per session: net P&L = realised + change in
+    unrealised + income - explicit costs - fees - borrow (``tests/test_books.py`` checks it)."""
+
     book_id: str
     pos: np.ndarray
     cash: float
@@ -39,10 +45,47 @@ class Sleeve:
     borrow_today: float = 0.0
     costs_today: float = 0.0
     turnover_today: float = 0.0
+    realised_today: float = 0.0
+    income_today: float = 0.0
+    cost: np.ndarray = field(default_factory=lambda: np.zeros(0))
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.cost.shape != self.pos.shape:
+            self.cost = np.zeros(self.pos.shape)
 
     def value(self, close: np.ndarray) -> float:
         return float(self.cash + np.dot(self.pos, close))
+
+    def trade(self, j: int, q: float, px: float) -> None:
+        """Average-cost book-keeping for ``q`` shares at ``px``; call before ``pos`` changes."""
+        p = float(self.pos[j])
+        if p == 0 or (p > 0) == (q > 0):
+            self.cost[j] += q * px
+            return
+        closing = math.copysign(min(abs(q), abs(p)), q)
+        avg = self.cost[j] / p
+        self.realised_today += -closing * (px - avg)
+        rest = q - closing
+        self.cost[j] = rest * px if p + closing == 0 else self.cost[j] + closing * avg
+
+    def exit(self, j: int, px: float) -> None:
+        """The whole position leaves at ``px`` (delisting); call before ``pos`` is zeroed."""
+        self.realised_today += float(self.pos[j]) * px - self.cost[j]
+        self.cost[j] = 0.0
+
+    def resize(self, j: int, unrounded: float, whole: float, px: float) -> None:
+        """A split: cost carries over to the new shares, and the fraction paid as cash in lieu at
+        ``px`` is a sale of that share of the cost basis."""
+        if unrounded == 0:
+            return
+        sold = (unrounded - whole) / unrounded
+        self.realised_today += (unrounded - whole) * px - self.cost[j] * sold
+        self.cost[j] *= 1 - sold
+
+    def unrealised(self, close: np.ndarray) -> float:
+        held = self.pos != 0
+        return float(np.dot(self.pos[held], close[held]) - self.cost[held].sum())
 
 
 class _Cash:

@@ -137,13 +137,21 @@ class GeneratorConfig(BaseModel):
     instruction_mix: dict[str, float] = {"VWAP_DAY": 0.5, "ARRIVAL": 0.3, "TARGET_CLOSE": 0.2}
 
 
-SIGNALS = ("reversal", "momentum", "low_vol")
 # signal -> (rebalance sessions, lookback, skip, instruction, urgency, alpha half-life in days)
 SIGNAL_DEFAULTS: dict[str, tuple[int, int, int, str, str, float]] = {
     "reversal": (5, 5, 0, "ARRIVAL", "HIGH", 3.0),  # last week's losers bounce: fast, urgent
     "momentum": (21, 252, 21, "VWAP_DAY", "MEDIUM", 60.0),  # 12-1 month winners: monthly
     "low_vol": (63, 252, 0, "TARGET_CLOSE", "LOW", 250.0),  # low trailing volatility: quarterly
+    "high_52w": (21, 252, 0, "VWAP_DAY", "MEDIUM", 90.0),  # near the 52-week high: monthly
+    "low_beta": (63, 252, 0, "TARGET_CLOSE", "LOW", 250.0),  # betting against beta: quarterly
+    "residual_mom": (21, 126, 21, "VWAP_DAY", "MEDIUM", 90.0),  # stock-specific 6-1 trend: monthly
+    "smooth_mom": (21, 126, 21, "VWAP_DAY", "MEDIUM", 90.0),  # trend built from many small days
+    "anti_lottery": (21, 21, 0, "VWAP_DAY", "MEDIUM", 30.0),  # shun last month's jackpot names
+    "buyback": (63, 126, 0, "TARGET_CLOSE", "LOW", 250.0),  # shrinking share count: quarterly
+    "volume_premium": (21, 126, 0, "VWAP_DAY", "MEDIUM", 30.0),  # unusual attention: monthly
+    "low_downside_beta": (63, 126, 0, "TARGET_CLOSE", "LOW", 250.0),  # falls less on down days
 }
+SIGNALS = tuple(SIGNAL_DEFAULTS)
 
 
 class BookConfig(BaseModel):
@@ -157,13 +165,32 @@ class BookConfig(BaseModel):
       tracking error of ``te_target_bps``, long-only; ``top`` holds the top ``quantile`` long;
       ``long_short`` is long the top and short the bottom quantile at ``gross_long`` / ``gross_short``
       (1.0/1.0 market neutral, 1.3/0.3 a 130/30). File books hold the file's signed weights.
+    * ``sector_neutral`` (signal books): rank names within their sector and size each sector to its
+      S&P weight, so the book's net sector weights match the index and its active return is stock
+      selection, not sector bets.
     """
 
     model_config = ConfigDict(extra="forbid")
     book_id: str = Field("BOOK", pattern=r"^[A-Z0-9_]{1,24}$")
     name: str | None = None
     source: Literal["index", "file", "signal"] = "signal"
-    signal: Literal["reversal", "momentum", "low_vol"] | None = "momentum"
+    signal: (
+        Literal[
+            "reversal",
+            "momentum",
+            "low_vol",
+            "high_52w",
+            "low_beta",
+            "residual_mom",
+            "smooth_mom",
+            "anti_lottery",
+            "buyback",
+            "volume_premium",
+            "low_downside_beta",
+        ]
+        | None
+    ) = "momentum"
+    sector_neutral: bool = False
     file: str | None = None
     file_sha256: str | None = None  # pinned when the run is submitted
     renormalize: bool = True  # file books: rescale after dropping names outside the universe
@@ -190,9 +217,11 @@ class BookConfig(BaseModel):
     @model_validator(mode="after")
     def check(self) -> BookConfig:
         if self.source == "signal" and self.signal is None:
-            raise ValueError("a signal book needs signal: reversal, momentum or low_vol")
+            raise ValueError(f"a signal book needs signal: one of {', '.join(SIGNALS)}")
         if self.source == "file" and not self.file:
             raise ValueError("a file book needs file (a model-portfolio CSV)")
+        if self.sector_neutral and self.source != "signal":
+            raise ValueError("sector_neutral applies to signal books only")
         if self.source == "signal":
             if self.construction == "long_short" and self.gross_short <= 0:
                 raise ValueError("long_short needs gross_short > 0")
@@ -295,6 +324,9 @@ class RunConfig(BaseModel):
             data.pop("fill")
         if not self.books:  # configs from before PM books keep their hash
             data.pop("books")
+        for b in data.get("books", []):  # ... and books from before sector-neutral construction
+            if not b.get("sector_neutral"):
+                b.pop("sector_neutral", None)
         if self.broker_quality == "uniform":  # ... and from before broker profiles
             data.pop("broker_quality")
         if self.cost.model == "formula":  # ... and from before learned cost models
@@ -400,6 +432,59 @@ PRESETS: dict[str, dict[str, Any]] = {
                 "signal": "low_vol",
                 "construction": "top",
                 "aum_share": 0.2,
+            },
+        ],
+    },
+    # Every PM keeps the S&P's sector weights and only picks stocks inside sectors, at a different
+    # horizon each: a week (reversal), a month (52-week high, momentum), a quarter (low beta).
+    # Reversal and momentum are both 130/30 and disagree about many of the same names, so the
+    # shared desk crosses a lot of their trades. The index core carries the rest of the fund.
+    "multi_pm_sector_neutral": {
+        "broker_quality": "profiles",
+        "desk_policy": "pm_books",
+        "name": "Multi-PM stock pickers: sector-neutral pods on one desk",
+        "fund_id": "MULTI_PM",
+        "strategy": "multi_book",
+        "books": [
+            {"book_id": "CORE", "source": "index", "signal": None, "aum_share": 0.35},
+            {
+                "book_id": "REV_SN",
+                "source": "signal",
+                "signal": "reversal",
+                "sector_neutral": True,
+                "construction": "long_short",
+                "gross_long": 1.3,
+                "gross_short": 0.3,
+                "weighting": "equal",
+                "no_trade_band_bps": 5.0,
+                "aum_share": 0.15,
+            },
+            {
+                "book_id": "H52_SN",
+                "source": "signal",
+                "signal": "high_52w",
+                "sector_neutral": True,
+                "te_target_bps": 250.0,
+                "aum_share": 0.20,
+            },
+            {
+                "book_id": "MOM_SN",
+                "source": "signal",
+                "signal": "momentum",
+                "sector_neutral": True,
+                "construction": "long_short",
+                "gross_long": 1.3,
+                "gross_short": 0.3,
+                "aum_share": 0.15,
+            },
+            {
+                "book_id": "BAB_SN",
+                "source": "signal",
+                "signal": "low_beta",
+                "sector_neutral": True,
+                "construction": "top",
+                "max_turnover": 0.5,
+                "aum_share": 0.15,
             },
         ],
     },

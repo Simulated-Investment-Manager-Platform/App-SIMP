@@ -7,7 +7,7 @@ import * as React from "react";
 
 import { type Col, DataTable } from "@/components/DataTable";
 import { Button, ErrorBox, Select, Skeleton, Status } from "@/components/ui";
-import { useRuns } from "@/lib/hooks";
+import { useAccess, useRuns } from "@/lib/hooks";
 import { ago, day } from "@/lib/format";
 
 export default function RunsPage() {
@@ -15,6 +15,7 @@ export default function RunsPage() {
   const runs = useRuns(status ? { status } : {}, 3000);
   const [sel, setSel] = React.useState<string[]>([]);
   const router = useRouter();
+  const { canEdit } = useAccess();
   const cols: Col<any>[] = [
     {
       id: "sel",
@@ -61,7 +62,7 @@ export default function RunsPage() {
           <Button disabled={sel.length < 2} onClick={() => router.push(`/runs/compare?ids=${sel.join(",")}`)}>
             <GitCompare className="h-4 w-4" /> Compare {sel.length > 0 ? `(${sel.length})` : ""}
           </Button>
-          <Link href="/runs/new"><Button variant="primary"><Plus className="h-4 w-4" /> New run</Button></Link>
+          {canEdit && <Link href="/runs/new"><Button variant="primary"><Plus className="h-4 w-4" /> New run</Button></Link>}
         </div>
       </div>
       {runs.error && <ErrorBox error={runs.error} />}

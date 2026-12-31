@@ -150,7 +150,9 @@ def t2_needs(run_id: str) -> Any:
     smap, ref = _latest(lake, "derived", "security_map"), _latest(lake, "bmll", "reference_listing")
     if smap is None or ref is None:
         raise typer.BadParameter("no live snapshot in the lake: run `simp data pull --source live` first")
-    return resolve_needs(pairs, smap, ref).sort("date", "ticker")
+    return resolve_needs(pairs, smap, ref, _latest(lake, "crsp", "stksecurityinfohist")).sort(
+        "date", "ticker"
+    )
 
 
 @data_app.command("export-t2-needs")
@@ -283,6 +285,20 @@ def tca_dataset(
         n = feats.filter(pl.col("hist_stc_vol_bps").is_not_null())
         if n.height:
             typer.echo(f"  start-to-close history from {n['date'].min()} to {n['date'].max()}")
+
+
+@data_app.command("verify-lake")
+def verify_lake() -> None:
+    """Check that every file each snapshot needs is present and unchanged. Run after copying the lake."""
+    from simp.data.lake.store import Lake
+
+    snapshots, files, bad = Lake().check_files()
+    for rel in bad:
+        typer.echo(f"missing or changed: {rel}")
+    if snapshots == 0 or bad:
+        typer.echo(f"lake check FAILED: {snapshots} snapshots, {len(bad)} of {files} files bad")
+        raise typer.Exit(1)
+    typer.echo(f"lake check passed: {snapshots} snapshots, {files} files")
 
 
 @data_app.command("export-isins")

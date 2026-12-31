@@ -9,7 +9,7 @@ import { AnimatedTabs } from "@/components/aceternity";
 import { type Col, DataTable } from "@/components/DataTable";
 import { Badge, Button, Card, CardHeader, ErrorBox, Input, Select, Skeleton, Stat, Status } from "@/components/ui";
 import { sendJson } from "@/lib/api/client";
-import { useJson } from "@/lib/hooks";
+import { useAccess, useJson } from "@/lib/hooks";
 import { ago, num, pct } from "@/lib/format";
 
 type Tab = "lake" | "jobs" | "mapping" | "ca";
@@ -76,6 +76,7 @@ function Lake({ cov }: { cov: any }) {
 }
 
 function Jobs() {
+  const { canEdit } = useAccess();
   const qc = useQueryClient();
   const jobs = useJson(["jobs"], "/data/jobs", undefined, { refetch: 3000 });
   const cov = useJson(["coverage"], "/data/coverage");
@@ -108,7 +109,7 @@ function Jobs() {
       <CardHeader
         title="Pull jobs"
         subtitle="CRSP directly from WRDS; BMLL via the SDK puller or a Data Lab job. Synthetic regenerates the schema-identical stand-in."
-        right={
+        right={canEdit && (
           <div className="flex items-center gap-2">
             <Select value={source ?? ""} onChange={(e) => setSource(e.target.value)}>
               <option value="synthetic">synthetic</option>
@@ -117,7 +118,7 @@ function Jobs() {
             {source === "synthetic" && <Input value={seed} onChange={(e) => setSeed(e.target.value)} className="h-8 w-28" aria-label="Seed" />}
             <Button variant="primary" size="sm" onClick={pull}><RefreshCw className="h-3.5 w-3.5" /> Pull now</Button>
           </div>
-        }
+        )}
       />
       <DataTable data={jobs.data ?? []} height={420} className="rounded-none border-x-0 border-b-0" columns={cols} rowKey={(r: any) => r.job_id} empty="No pull jobs yet" />
     </Card>
@@ -125,6 +126,7 @@ function Jobs() {
 }
 
 function MappingQueue() {
+  const { canEdit } = useAccess();
   const qc = useQueryClient();
   const q = useJson(["mapping-review"], "/data/mapping-review");
   const [lid, setLid] = React.useState<Record<string, string>>({});
@@ -147,7 +149,7 @@ function MappingQueue() {
     {
       id: "act",
       header: "Action",
-      cell: ({ row }) => (
+      cell: ({ row }) => canEdit && (
         <div className="flex items-center gap-1">
           <Input placeholder="ListingId" value={lid[row.original.permno] ?? ""} onChange={(e) => setLid((x) => ({ ...x, [row.original.permno]: e.target.value }))} className="h-7 w-28 text-xs" />
           <Button size="sm" onClick={() => act(row.original, "FIX")}>Approve fix</Button>
@@ -167,6 +169,7 @@ function MappingQueue() {
 }
 
 function CaQueue() {
+  const { canEdit } = useAccess();
   const qc = useQueryClient();
   const [status, setStatus] = React.useState("PENDING");
   const q = useJson(["ca", status], "/data/corporate-actions", { status: status || undefined, limit: 500 });
@@ -194,7 +197,7 @@ function CaQueue() {
     {
       id: "act",
       header: "Review",
-      cell: ({ row }) => (
+      cell: ({ row }) => canEdit && (
         <div className="flex gap-1">
           <Button size="sm" disabled={row.original.type === "MG"} onClick={() => act(row.original, "APPROVED")}>Approve</Button>
           <Button size="sm" variant="ghost" onClick={() => act(row.original, "REJECTED")}>Reject</Button>

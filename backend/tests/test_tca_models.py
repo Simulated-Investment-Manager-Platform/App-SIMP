@@ -247,3 +247,18 @@ def test_closest_overall_needs_the_model_to_price_most_orders() -> None:
     g = {m["name"]: m for m in out["models"]}
     assert g["hist"]["coverage"] == pytest.approx(0.1) and g["hist"]["mae_bps"] == pytest.approx(0.0)
     assert out["best"] == "daily" and out["daily_only"] == n - 1
+
+
+def test_a_damaged_prediction_cache_is_rebuilt(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from simp.analytics.tca_models import _read_cache, _write_cache
+
+    path = tmp_path / "cache" / "run.parquet"
+    df = pl.DataFrame({"pm_order_id": ["a"], "pred__x": [1.5]})
+    assert _read_cache(path) is None
+    _write_cache(path, df)
+    assert _read_cache(path).equals(df)  # type: ignore[union-attr]
+    path.write_bytes(path.read_bytes()[:-9] + b"PAR1")
+    assert _read_cache(path) is None
+    _write_cache(path, df)
+    assert _read_cache(path).equals(df)  # type: ignore[union-attr]
+    assert [p.name for p in path.parent.iterdir()] == ["run.parquet"]

@@ -28,3 +28,6 @@ dump.rdb
 *.rdb
 /brag-output-*
 /portfolio-assets
+# Deployment
+/deploy/*.dump
+/deploy/*.dump.part

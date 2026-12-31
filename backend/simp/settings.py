@@ -13,6 +13,10 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_SESSION_SECRET = "dev-only-change-me"
+# Published in this repository, so never good enough for a site that is online.
+PUBLIC_SECRETS = (DEFAULT_SESSION_SECRET, "change-me", "replace-with-a-long-random-string")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SIMP_", env_file=".env", extra="ignore")
@@ -30,10 +34,13 @@ class Settings(BaseSettings):
     # Job queue: "dramatiq" uses Redis workers; "inline" runs jobs in an API thread (dev / tests).
     queue: Literal["dramatiq", "inline"] = "dramatiq"
 
-    # Auth: "dev" trusts the X-SIMP-User header against the allow-list; "oauth" uses GitHub OAuth.
-    auth_mode: Literal["dev", "oauth"] = "dev"
+    # Auth:
+    #   dev:    trusts the X-SIMP-User header against the allow-list (local machine only)
+    #   oauth:  everyone signs in with GitHub; only allow-listed users get in
+    #   public: anyone can view without signing in; allow-listed users sign in with GitHub to do more
+    auth_mode: Literal["dev", "oauth", "public"] = "dev"
     allowed_users: str = "tanish:researcher,andrew:viewer,admin:admin"
-    session_secret: SecretStr = SecretStr("dev-only-change-me")
+    session_secret: SecretStr = SecretStr(DEFAULT_SESSION_SECRET)
     oauth_client_id: str | None = None
     oauth_client_secret: SecretStr | None = None
     web_origin: str = "http://localhost:3000"
@@ -49,6 +56,17 @@ class Settings(BaseSettings):
     # T2 on live data: fetch missing Trades Plus minute bars during a run with the isolated puller.
     t2_auto_fetch: bool = True
     bmll_puller_dir: Path = Path(__file__).resolve().parents[1] / "connectors" / "bmll_puller"
+
+    def check_safe_to_serve(self) -> None:
+        """Refuse to start an online deployment that anyone could sign in to as an admin."""
+        if self.auth_mode == "dev":
+            return
+        secret = self.session_secret.get_secret_value()
+        if secret in PUBLIC_SECRETS or len(secret) < 32:
+            raise RuntimeError(
+                f"SIMP_AUTH_MODE={self.auth_mode} needs a private SIMP_SESSION_SECRET of at least 32 "
+                "characters. Create one with: openssl rand -hex 32"
+            )
 
     def allowed_user_roles(self) -> dict[str, str]:
         out: dict[str, str] = {}

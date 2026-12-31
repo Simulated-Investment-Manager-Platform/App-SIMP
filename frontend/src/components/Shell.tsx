@@ -9,7 +9,7 @@ import * as React from "react";
 import { MobileNav, type NavItem, Sidebar, VanishInput } from "@/components/aceternity";
 import { DataLabel } from "@/components/ui";
 import { getJson } from "@/lib/api/client";
-import { useMe } from "@/lib/hooks";
+import { useAccess, useMe } from "@/lib/hooks";
 
 const NAV: NavItem[] = [
   { href: "/", label: "Overview", icon: <LayoutGrid /> },
@@ -87,6 +87,7 @@ function GlobalSearch() {
 export function Shell({ children }: { children: React.ReactNode }) {
   const path = usePathname() ?? "/";
   const me = useMe();
+  const { guest } = useAccess();
   const cov = useQuery({ queryKey: ["coverage-label"], queryFn: () => getJson("/data/coverage"), staleTime: 120_000 });
   const status = (me.error as { status?: number } | null)?.status;
   if (status === 401 || status === 403) {
@@ -116,7 +117,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <div className="ml-auto flex items-center gap-2">
             <DataLabel label={cov.data?.data_label} />
             <ThemeToggle />
-            {me.data && (
+            {guest && (
+              <a href="/api/auth/login" title="Team members only. Everyone can view without signing in." className="whitespace-nowrap rounded-md px-2 py-1 text-xs text-ink-2 hover:bg-line/50">
+                View only · Sign in
+              </a>
+            )}
+            {me.data && !guest && (
               <Link href="/settings" className="flex items-center gap-2 rounded-md px-2 py-1 text-xs text-ink-2 hover:bg-line/50">
                 <span className="grid h-6 w-6 place-items-center rounded-full bg-line text-[11px] font-semibold uppercase text-ink">{me.data.username[0]}</span>
                 <span className="hidden sm:inline">

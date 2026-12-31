@@ -96,6 +96,17 @@ def test_multi_book_run_persists_books(client) -> None:  # type: ignore[no-untyp
     assert {x["book_id"] for x in b["books"]} == {"INDEX", "MOM", "REV", "LOWVOL"} == set(b["daily"])
     pm = client.get(f"/api/runs/{rid}/orders", params={"level": "pm", "limit": 1000}).json()
     assert pm["total"] > 0
+    # the PM book page: daily P&L split, implementation costs and each day's buys and sells
+    mom = client.get(f"/api/runs/{rid}/orders", params={"level": "pm", "book": "MOM", "limit": 1}).json()
+    assert 0 < mom["total"] < pm["total"]
+    d = client.get(f"/api/runs/{rid}/books/MOM", params={"top": 5}).json()
+    assert d["report"]["book_id"] == "MOM" and d["daily"]
+    assert sum(x["n_orders"] for x in d["daily"]) == mom["total"]
+    assert any(x["realised_pnl_usd"] for x in d["daily"]) and d["daily"][-1]["unrealised_pnl_usd"] is not None
+    assert sum(x["execution_usd"] + x["delay_usd"] for x in d["daily"]) != 0
+    day, top = next(iter(d["orders"].items()))
+    assert top[0]["ticker"] and len([o for o in top if o["side"] == "BUY"]) <= 5
+    assert client.get(f"/api/runs/{rid}/books/NOPE").status_code == 404
 
 
 def test_lineage_and_orders(client, run_id) -> None:  # type: ignore[no-untyped-def]
@@ -153,6 +164,24 @@ def test_exports_refuse_raw_and_watermark(client, run_id) -> None:  # type: igno
     r = client.post("/api/exports", json={"run_id": run_id, "table": "tca_order"})
     assert r.status_code == 200
     assert r.text.startswith("# SIMP export") and "SYNTHETIC" in r.text.splitlines()[0]
+
+
+def test_export_works_for_live_data(client, run_id) -> None:  # type: ignore[no-untyped-def]
+    """The watermark also travels in a header, which can only carry plain characters."""
+    from sqlalchemy import text
+
+    from simp.db.session import get_engine
+
+    def label(value: str) -> None:
+        with get_engine().begin() as c:
+            c.execute(text("update run set data_label=:v where run_id=:r"), {"v": value, "r": run_id})
+
+    label("CRSP")
+    try:
+        r = client.post("/api/exports", json={"run_id": run_id, "table": "nav_daily"})
+    finally:
+        label("SYNTHETIC")
+    assert r.status_code == 200 and "not for redistribution" in r.headers["x-simp-watermark"]
 
 
 def test_merger_cannot_be_approved(client) -> None:  # type: ignore[no-untyped-def]

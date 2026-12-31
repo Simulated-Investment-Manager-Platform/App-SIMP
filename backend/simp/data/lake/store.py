@@ -25,6 +25,7 @@ import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,13 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+@lru_cache(maxsize=512)
+def _read_manifest(path: Path, mtime_ns: int) -> dict[str, Any]:
+    """One parsed manifest. They are written once and list thousands of files, so parse each only once."""
+    data: dict[str, Any] = json.loads(path.read_text())
+    return data
 
 
 @dataclass
@@ -137,7 +145,7 @@ class Lake:
         if not mroot.exists():
             return out
         for p in sorted(mroot.glob("*/*/*.json")):
-            out.append(json.loads(p.read_text()))
+            out.append(dict(_read_manifest(p, p.stat().st_mtime_ns)))
         return out
 
     def latest_manifest(self, source: str, dataset: str) -> dict[str, Any] | None:
@@ -190,6 +198,25 @@ class Lake:
                 f = self.root / rel
                 if not f.exists() or sha256_file(f) != digest:
                     raise DataMissingError(f"lake file {rel} is missing or changed since manifest {mh}")
+
+    def check_files(self) -> tuple[int, int, list[str]]:
+        """Check the files of every snapshot, hashing each file once even when snapshots share it.
+        Returns (snapshots, files checked, files or manifests that are missing or changed)."""
+        snapshots = self.snapshots()
+        expected: dict[str, str] = {}
+        bad: list[str] = []
+        for snap in snapshots:
+            for key, manifest_hash in snap["manifests"].items():
+                p = self.root / "_manifests" / key / f"{manifest_hash}.json"
+                if p.exists():
+                    expected.update(json.loads(p.read_text())["files"])
+                elif str(p.relative_to(self.root)) not in bad:
+                    bad.append(str(p.relative_to(self.root)))
+        for rel in sorted(expected):
+            f = self.root / rel
+            if not f.exists() or sha256_file(f) != expected[rel]:
+                bad.append(rel)
+        return len(snapshots), len(expected), bad
 
     def manifest_for(self, snapshot_hash: str, source: str, dataset: str) -> dict[str, Any]:
         snap = self.snapshot(snapshot_hash)

@@ -46,6 +46,8 @@ pnpm build && pnpm start                     # http://localhost:3000 (proxies /a
 Or run the whole stack with Docker: `docker compose up -d --build`, then
 `docker compose run --rm api simp db upgrade` and `docker compose run --rm api simp data pull`.
 
+To put it online (Vercel, one small server and a data lake in cloud storage), see [docs/deploy.md](docs/deploy.md).
+
 ### CLI
 
 | Command | What it does |

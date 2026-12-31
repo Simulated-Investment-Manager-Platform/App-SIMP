@@ -1,7 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { BarChart3, ListTree, LineChart, RotateCcw } from "lucide-react";
+import { BarChart3, Briefcase, ListTree, LineChart, RotateCcw } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import * as React from "react";
@@ -11,7 +11,7 @@ import { MultiStepLoader, type StepState } from "@/components/aceternity";
 import { BooksPanel } from "@/components/BooksPanel";
 import { Badge, Button, Card, CardHeader, DataLabel, ErrorBox, KV, Skeleton, Stat, Status } from "@/components/ui";
 import { sendJson } from "@/lib/api/client";
-import { useRun } from "@/lib/hooks";
+import { useAccess, useRun } from "@/lib/hooks";
 import { bps, dt, num, pct, usd } from "@/lib/format";
 
 const STAGES = [
@@ -28,6 +28,7 @@ export default function RunDetail() {
   const run = useRun(runId, true);
   const qc = useQueryClient();
   const router = useRouter();
+  const { canEdit } = useAccess();
   const [events, setEvents] = React.useState<Ev[]>([]);
   const [progress, setProgress] = React.useState<any>(null);
 
@@ -87,9 +88,12 @@ export default function RunDetail() {
               <Link href={`/funds/${r.fund_id}?run=${r.run_id}`}><Button><LineChart className="h-4 w-4" /> Fund</Button></Link>
               <Link href={`/tca?run=${r.run_id}`}><Button><BarChart3 className="h-4 w-4" /> TCA</Button></Link>
               <Link href={`/blotter?run=${r.run_id}`}><Button><ListTree className="h-4 w-4" /> Blotter</Button></Link>
+              {s.books?.books?.length > 0 && (
+                <Link href={`/runs/${r.run_id}/books`}><Button><Briefcase className="h-4 w-4" /> PM books</Button></Link>
+              )}
             </>
           )}
-          <Button onClick={replay}><RotateCcw className="h-4 w-4" /> Replay</Button>
+          {canEdit && <Button onClick={replay}><RotateCcw className="h-4 w-4" /> Replay</Button>}
         </div>
       </div>
 
@@ -124,7 +128,7 @@ export default function RunDetail() {
               <Stat label="Notional traded" value={<span className="num">{usd(s.tca?.exec?.notional)}</span>} sub={`${num(s.counts?.fills)} fills`} />
             </div>
           )}
-          {done && s.books?.books?.length > 0 && <BooksPanel books={s.books} />}
+          {done && s.books?.books?.length > 0 && <BooksPanel books={s.books} runId={r.run_id} />}
           <Card>
             <CardHeader title="Run record" />
             <div className="grid gap-6 p-4 md:grid-cols-2">

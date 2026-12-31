@@ -10,7 +10,7 @@ import { Waterfall } from "@/components/charts";
 import { type Col, DataTable } from "@/components/DataTable";
 import { Button, Card, CardHeader, Empty, Skeleton, Status } from "@/components/ui";
 import { sendJson } from "@/lib/api/client";
-import { useJson } from "@/lib/hooks";
+import { useAccess, useJson } from "@/lib/hooks";
 import { ago, bps, usd } from "@/lib/format";
 
 const KINDS = [
@@ -24,6 +24,7 @@ const KINDS = [
 
 export default function Studies() {
   const qc = useQueryClient();
+  const { canEdit } = useAccess();
   const [sel, setSel] = useQueryState("study", parseAsString);
   const list = useJson(["studies"], "/studies", undefined, { refetch: 4000 });
   const one = useJson(["study", sel], sel ? `/studies/${sel}` : null, undefined, { refetch: 4000 });
@@ -51,7 +52,7 @@ export default function Studies() {
               <div className="text-sm font-semibold">{name}</div>
               <p className="mt-1 text-xs text-ink-2">{d}</p>
             </div>
-            <Button size="sm" className="mt-3" onClick={() => start(k, name)}>Start study</Button>
+            {canEdit && <Button size="sm" className="mt-3" onClick={() => start(k, name)}>Start study</Button>}
           </Card>
         ))}
       </div>

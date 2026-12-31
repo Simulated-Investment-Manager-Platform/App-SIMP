@@ -920,6 +920,16 @@
        "title": "Code",
        "type": "string"
       }
+     },
+     {
+      "in": "query",
+      "name": "state",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "State",
+       "type": "string"
+      }
      }
     ],
     "responses": {
@@ -2338,6 +2348,70 @@
     ]
    }
   },
+  "/api/runs/{run_id}/books/{book_id}": {
+   "get": {
+    "description": "One PM book, day by day: NAV against its paper portfolio, P&L split into realised,\nunrealised, income and costs (the book's ledger costs plus its orders' implementation\nshortfall in dollars), and each day's decisions: the largest `top` buys and sells, with the\nday's counts and notionals so the chart can mark every trading day.",
+    "operationId": "book_detail_api_runs__run_id__books__book_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "run_id",
+      "required": true,
+      "schema": {
+       "title": "Run Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "book_id",
+      "required": true,
+      "schema": {
+       "title": "Book Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "top",
+      "required": false,
+      "schema": {
+       "default": 25,
+       "title": "Top",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Book Detail Api Runs  Run Id  Books  Book Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Book Detail",
+    "tags": [
+     "runs"
+    ]
+   }
+  },
   "/api/runs/{run_id}/events": {
    "get": {
     "description": "Server-sent events: stage / progress / log / error / done.",
@@ -2814,6 +2888,22 @@
         }
        ],
        "title": "Trader Order Id"
+      }
+     },
+     {
+      "in": "query",
+      "name": "book",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Book"
       }
      },
      {

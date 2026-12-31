@@ -8,20 +8,23 @@ import { AnimatedTabs } from "@/components/aceternity";
 import { type Col, DataTable } from "@/components/DataTable";
 import { Badge, Button, Card, CardHeader, ErrorBox, Input, Select, Skeleton } from "@/components/ui";
 import { sendJson } from "@/lib/api/client";
-import { useJson, useMe } from "@/lib/hooks";
+import { useAccess, useJson, useMe } from "@/lib/hooks";
 
 type Tab = "users" | "brokers" | "venues" | "policy";
 
 export default function Settings() {
   const [tab, setTab] = React.useState<Tab>("policy");
+  const { canExport: member } = useAccess(); // signed in and on the allow-list
+  const tabs: { value: Tab; label: string }[] = [{ value: "policy", label: "Desk policy" }, { value: "brokers", label: "Brokers" }, { value: "venues", label: "Venues" }];
+  if (member) tabs.splice(1, 0, { value: "users", label: "Users & roles" });
   return (
     <div className="space-y-4">
       <div>
         <h1 className="text-xl font-semibold">Settings</h1>
-        <p className="text-sm text-ink-2">Users and roles, simulated brokers and venues, and the desk policy (data, not code).</p>
+        <p className="text-sm text-ink-2">{member ? "Users and roles, simulated" : "Simulated"} brokers and venues, and the desk policy (data, not code).</p>
       </div>
-      <AnimatedTabs<Tab> value={tab} onChange={setTab} tabs={[{ value: "policy", label: "Desk policy" }, { value: "users", label: "Users & roles" }, { value: "brokers", label: "Brokers" }, { value: "venues", label: "Venues" }]} />
-      {tab === "users" && <Users />}
+      <AnimatedTabs<Tab> value={tab} onChange={setTab} tabs={tabs} />
+      {tab === "users" && member && <Users />}
       {tab === "brokers" && <Simple path="/brokers" cols={brokerCols} k="broker_id" title="Brokers" subtitle="Commission schedules; Broker C runs portfolio trades at a fixed fee with a closing-price guarantee" />}
       {tab === "venues" && <Simple path="/venues" cols={venueCols} k="mic" title="Venues" subtitle="MIC, auction support and fee model (USD per share; negative = rebate)" />}
       {tab === "policy" && <Policy />}
@@ -87,6 +90,7 @@ function Simple({ path, cols, k, title, subtitle }: { path: string; cols: Col<an
 
 function Policy() {
   const qc = useQueryClient();
+  const { canEdit, canExport } = useAccess();
   const q = useJson(["policies"], "/desk-policies");
   const [name, setName] = React.useState("default");
   const [text, setText] = React.useState("");
@@ -96,10 +100,10 @@ function Policy() {
     if (p) setText(p.yaml);
   }, [q.data, name]);
   React.useEffect(() => {
-    if (!text) return;
+    if (!text || !canExport) return; // visitors cannot edit, so there is nothing to validate
     const t = setTimeout(async () => setVal(await sendJson("POST", "/desk-policies/validate", { yaml: text })), 350);
     return () => clearTimeout(t);
-  }, [text]);
+  }, [text, canExport]);
   const save = async (as: string) => {
     try {
       await sendJson("PUT", `/desk-policies/${as}`, { yaml: text });
@@ -119,8 +123,8 @@ function Policy() {
         right={
           <div className="flex items-center gap-2">
             <Select value={name} onChange={(e) => setName(e.target.value)}>{(q.data ?? []).map((p: any) => <option key={p.name}>{p.name}</option>)}</Select>
-            <Button size="sm" disabled={!val?.ok} onClick={() => save(name)}>Save</Button>
-            <Button size="sm" disabled={!val?.ok} onClick={() => { const n = prompt("Save as new policy name:", `${name}-variant`); if (n) save(n); }}>Save as…</Button>
+            {canEdit && <Button size="sm" disabled={!val?.ok} onClick={() => save(name)}>Save</Button>}
+            {canEdit && <Button size="sm" disabled={!val?.ok} onClick={() => { const n = prompt("Save as new policy name:", `${name}-variant`); if (n) save(n); }}>Save as…</Button>}
           </div>
         }
       />
@@ -129,11 +133,12 @@ function Policy() {
           aria-label="Desk policy YAML"
           spellCheck={false}
           value={text}
+          readOnly={!canEdit}
           onChange={(e) => setText(e.target.value)}
           className="min-h-[560px] w-full resize-y border-0 bg-raised p-4 font-mono text-xs leading-5 text-ink focus:outline-none"
         />
         <div className="border-l border-line p-4 text-xs">
-          {val?.ok ? <Badge tone="good">valid · {val.rules} rules</Badge> : <Badge tone="critical">invalid</Badge>}
+          {val && (val.ok ? <Badge tone="good">valid · {val.rules} rules</Badge> : <Badge tone="critical">invalid</Badge>)}
           <ul className="mt-3 space-y-1 text-critical">{(val?.errors ?? []).map((e) => <li key={e} className="font-mono">{e}</li>)}</ul>
           <div className="mt-4 space-y-2 text-ink-2">
             <p><b>when</b>: reason, instruction, max_notional, basket, max_pct_expected_auction, max_pct_adv</p>

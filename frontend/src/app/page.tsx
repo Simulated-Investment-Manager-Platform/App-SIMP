@@ -8,11 +8,13 @@ import { useRouter } from "next/navigation";
 import { BackgroundBeams, BentoGrid, BentoItem, HoverCards, MovingBorderButton, Spotlight } from "@/components/aceternity";
 import { Sparkline } from "@/components/charts";
 import { Badge, DataLabel, Empty, ErrorBox, Skeleton, Status } from "@/components/ui";
+import { useAccess } from "@/lib/hooks";
 import { getJson } from "@/lib/api/client";
 import { ago, bps, pct, usd } from "@/lib/format";
 
 export default function Overview() {
   const router = useRouter();
+  const { canEdit } = useAccess();
   const q = useQuery({ queryKey: ["overview"], queryFn: () => getJson("/overview"), refetchInterval: 10_000 });
   const d = q.data;
   return (
@@ -31,9 +33,15 @@ export default function Overview() {
             data, and measured with notional-weighted fund and order-level analytics.
           </p>
           <div className="mt-6 flex flex-wrap items-center gap-3">
-            <MovingBorderButton onClick={() => router.push("/runs/new")}>
-              <Play className="h-4 w-4" /> Run simulation
-            </MovingBorderButton>
+            {canEdit ? (
+              <MovingBorderButton onClick={() => router.push("/runs/new")}>
+                <Play className="h-4 w-4" /> Run simulation
+              </MovingBorderButton>
+            ) : (
+              <MovingBorderButton onClick={() => router.push("/runs")}>
+                <Play className="h-4 w-4" /> Explore the runs
+              </MovingBorderButton>
+            )}
             <Link href="/tca" className="text-sm font-medium text-ink-2 hover:text-ink">
               Open TCA →
             </Link>

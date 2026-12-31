@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -25,8 +26,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import polars as pl
+import structlog
 
 from simp.errors import DataMissingError
+
+log = structlog.get_logger(__name__)
 
 KINDS = ("formula", "sklearn", "ensemble")
 
@@ -330,6 +334,28 @@ def history_note(snapshot: str) -> str | None:
     return f if isinstance(f, str) else None
 
 
+def _read_cache(path: Path) -> pl.DataFrame | None:
+    """The cached predictions, or None when there are none or the file cannot be read (it is rebuilt)."""
+    if not path.exists():
+        return None
+    try:
+        return pl.read_parquet(path)
+    except pl.exceptions.PolarsError:
+        log.warning("prediction cache unreadable, rebuilding", file=path.name)
+        return None
+
+
+def _write_cache(path: Path, df: pl.DataFrame) -> None:
+    """Write next to the target, then rename: a reader or a second writer never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        df.write_parquet(tmp)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def predict_run(run_id: str, snapshot: str, lake_root: Path) -> tuple[pl.DataFrame, list[dict[str, Any]]]:
     """Every model's predicted cost (bps) for each continuous order of a run, cached in the lake per run and
     model set. A model on daily inputs prices every continuous order; one that reads the 30-minute history
@@ -345,8 +371,9 @@ def predict_run(run_id: str, snapshot: str, lake_root: Path) -> tuple[pl.DataFra
     shas = "v3|" + "|".join(sorted(str(c["sha256"]) for c in cards))  # v3: daily-input models
     key = hashlib.md5((shas + snapshot).encode()).hexdigest()[:12]
     cache = lake_root / "cache" / "tca_model_pred" / f"{run_id}__{key}.parquet"
-    if cache.exists():
-        return pl.read_parquet(cache), cards
+    cached = _read_cache(cache)
+    if cached is not None:
+        return cached, cards
     o = run_orders(run_id)
     if o.height == 0:
         return o, cards
@@ -415,8 +442,7 @@ def predict_run(run_id: str, snapshot: str, lake_root: Path) -> tuple[pl.DataFra
             with np.errstate(all="ignore"):
                 p[ok] = m.predict(X.loc[ok])
         out = out.with_columns(pl.Series(f"pred__{card['name']}", p))
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    out.write_parquet(cache)
+    _write_cache(cache, out)
     return out, cards
 
 

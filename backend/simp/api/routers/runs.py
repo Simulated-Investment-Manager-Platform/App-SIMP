@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sse_starlette.sse import EventSourceResponse
 
 from simp.analytics.fund import fund_report
-from simp.api.deps import User, current_user, one, require, rows
+from simp.api.deps import User, current_user, member, one, require, rows
 from simp.api.schemas import NavPoint, RunDetail, RunOut, SubmitOut
 from simp.config.run_config import PRESETS, RunConfig
 from simp.data.lake.store import Lake
@@ -61,7 +61,7 @@ def presets(_: User = Depends(current_user)) -> dict[str, Any]:
 
 
 @router.post("/runs/check")
-def check(cfg: dict[str, Any], _: User = Depends(current_user)) -> dict[str, Any]:
+def check(cfg: dict[str, Any], _: User = Depends(member)) -> dict[str, Any]:
     """Data-availability check before submit: config validity, snapshot, window coverage,
     model availability, mapping coverage."""
     out: dict[str, Any] = {"ok": True, "checks": []}
@@ -275,12 +275,24 @@ def compare(ids: str, _: User = Depends(current_user)) -> dict[str, Any]:
 
 
 @router.get("/runs/{run_id}", response_model=RunDetail)
-def get_run(run_id: str, _: User = Depends(current_user)) -> dict[str, Any]:
-    return _run(run_id)
+def get_run(run_id: str, u: User = Depends(current_user)) -> dict[str, Any]:
+    r = _run(run_id)
+    if u.is_guest and r["error"]:  # tracebacks name files and folders on the machine that ran it
+        r["error"] = {**r["error"], "traceback": "Shown to signed-in team members only."}
+    return r
+
+
+def _event_payload(e: dict[str, Any], u: User) -> dict[str, Any]:
+    p = dict(e["payload"] or {})
+    if u.is_guest and "traceback" in p:  # names files and folders on the machine that ran it
+        del p["traceback"]
+    return p
 
 
 @router.get("/runs/{run_id}/events")
-async def events(run_id: str, request: Request, after: int = 0) -> EventSourceResponse:
+async def events(
+    run_id: str, request: Request, after: int = 0, u: User = Depends(current_user)
+) -> EventSourceResponse:
     """Server-sent events: stage / progress / log / error / done."""
     _run(run_id)
 
@@ -300,7 +312,7 @@ async def events(run_id: str, request: Request, after: int = 0) -> EventSourceRe
                 yield {
                     "id": str(last),
                     "event": e["kind"],
-                    "data": json.dumps({"ts": e["ts"].isoformat(), **(e["payload"] or {})}, default=str),
+                    "data": json.dumps({"ts": e["ts"].isoformat(), **_event_payload(e, u)}, default=str),
                 }
                 if e["kind"] in ("done", "error"):
                     return
@@ -313,11 +325,14 @@ async def events(run_id: str, request: Request, after: int = 0) -> EventSourceRe
 
 
 @router.get("/runs/{run_id}/log")
-def run_log(run_id: str, _: User = Depends(current_user)) -> list[dict[str, Any]]:
-    return rows(
+def run_log(run_id: str, u: User = Depends(current_user)) -> list[dict[str, Any]]:
+    out = rows(
         "select id, ts, kind, payload from run_event where run_id=:r and kind<>'progress' order by id",
         r=run_id,
     )
+    for e in out:
+        e["payload"] = _event_payload(e, u)
+    return out
 
 
 @router.get("/runs/{run_id}/nav", response_model=list[NavPoint])
@@ -361,6 +376,76 @@ def books(run_id: str, _: User = Depends(current_user)) -> dict[str, Any]:
         )
     summ = (r.get("summary") or {}).get("books") or {"books": []}
     return {**summ, "daily": daily}
+
+
+def _nz(col: str) -> str:
+    return f"coalesce(nullif({col}, 'NaN'::float8), 0)"
+
+
+BOOK_DAY_COSTS = f"""
+select p.exec_date as date,
+  count(*) n_orders,
+  count(*) filter (where p.side='BUY') n_buys,
+  count(*) filter (where p.side='SELL') n_sells,
+  coalesce(sum(t.notional) filter (where p.side='BUY'), 0) buy_notional,
+  coalesce(sum(t.notional) filter (where p.side='SELL'), 0) sell_notional,
+  coalesce(sum({_nz("t.delay_bps")} / 1e4 * t.filled_qty * t.decision_price), 0) delay_usd,
+  coalesce(sum({_nz("t.execution_bps")} / 1e4 * t.filled_qty * t.decision_price), 0) execution_usd,
+  coalesce(sum({_nz("t.fees_usd")} + {_nz("t.commission_usd")}), 0) explicit_usd,
+  coalesce(sum({_nz("t.opportunity_bps")} / 1e4 * t.notional), 0) opportunity_usd
+from pm_order p left join tca_order t on t.pm_order_id=p.pm_order_id
+where p.run_id=:r and p.book_id=:b group by p.exec_date
+"""  # noqa: S608
+
+BOOK_ORDERS = """
+select * from (
+  select p.pm_order_id, p.exec_date as date, p.permno, t.ticker, p.side, p.reason, p.quantity, p.filled_qty,
+    p.decision_ts, p.decision_price, p.instruction, p.urgency, t.notional, t.exec_notional, t.avg_price,
+    t.is_bps, t.exec_cost_bps, t.main_strategy,
+    row_number() over (partition by p.exec_date, p.side order by t.notional desc nulls last) rk
+  from pm_order p left join tca_order t on t.pm_order_id=p.pm_order_id
+  where p.run_id=:r and p.book_id=:b
+) x where rk <= :k order by date, side, rk
+"""
+
+
+@router.get("/runs/{run_id}/books/{book_id}")
+def book_detail(run_id: str, book_id: str, top: int = 25, _: User = Depends(current_user)) -> dict[str, Any]:
+    """One PM book, day by day: NAV against its paper portfolio, P&L split into realised,
+    unrealised, income and costs (the book's ledger costs plus its orders' implementation
+    shortfall in dollars), and each day's decisions: the largest `top` buys and sells, with the
+    day's counts and notionals so the chart can mark every trading day."""
+    _run(run_id)
+    daily = rows("select * from book_daily where run_id=:r and book_id=:b order by date", r=run_id, b=book_id)
+    if not daily:
+        raise HTTPException(404, f"book {book_id} not in run {run_id}")
+    costs = {x["date"]: x for x in rows(BOOK_DAY_COSTS, r=run_id, b=book_id)}
+    zero = {k: 0.0 for k in ("delay_usd", "execution_usd", "explicit_usd", "opportunity_usd")}
+    out = []
+    for x in daily:
+        c = costs.get(x["date"]) or {}
+        out.append(
+            {
+                **{
+                    k: (v if k == "date" or v is None else _f(v))
+                    for k, v in x.items()
+                    if k not in ("run_id", "book_id")
+                },
+                **{k: _f(c.get(k, z)) for k, z in zero.items()},
+                **{k: int(c.get(k) or 0) for k in ("n_orders", "n_buys", "n_sells")},
+                "buy_notional": _f(c.get("buy_notional")),
+                "sell_notional": _f(c.get("sell_notional")),
+            }
+        )
+    orders: dict[str, list[dict[str, Any]]] = {}
+    for o in rows(BOOK_ORDERS, r=run_id, b=book_id, k=max(1, min(top, 500))):
+        o.pop("rk", None)
+        orders.setdefault(o["date"].isoformat(), []).append(
+            {k: (v if v is None or isinstance(v, str | date) else _f(v)) for k, v in o.items()}
+        )
+    summ = (_run(run_id).get("summary") or {}).get("books") or {"books": []}
+    report = next((b for b in summ.get("books", []) if b.get("book_id") == book_id), None)
+    return {"book_id": book_id, "report": report, "daily": out, "orders": orders}
 
 
 @router.get("/runs/{run_id}/benchmark")

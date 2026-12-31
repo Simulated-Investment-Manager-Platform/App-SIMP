@@ -13,7 +13,7 @@ import { FillPanel } from "@/components/FillPanel";
 import { LineageDrawer } from "@/components/Lineage";
 import { Badge, Button, Card, CardHeader, CostCell, DataLabel, Empty, ErrorBox, Select, Seg, Skeleton, Stat } from "@/components/ui";
 import { exportTable } from "@/lib/exports";
-import { useJson } from "@/lib/hooks";
+import { useAccess, useJson } from "@/lib/hooks";
 import { bps, num, pct, usd } from "@/lib/format";
 
 const METHODS = ["ACTUAL", "T0", "MOC", "VWAP", "ARRIVAL", "HANDOFF"] as const;
@@ -37,6 +37,7 @@ export function TcaPanel({ runId }: { runId: string }) {
 }
 
 function TcaPanelBody({ runId }: { runId: string }) {
+  const { canExport } = useAccess();
   const [f, setF] = useQueryStates({
     date: parseAsString.withDefault(""),
     method: parseAsString.withDefault("ACTUAL"),
@@ -120,9 +121,11 @@ function TcaPanelBody({ runId }: { runId: string }) {
               One-date study →
             </Link>
           )}
-          <Button size="sm" onClick={() => exportTable(runId, "tca_buckets")}>
-            <Download className="h-3.5 w-3.5" /> Buckets CSV
-          </Button>
+          {canExport && (
+            <Button size="sm" onClick={() => exportTable(runId, "tca_buckets")}>
+              <Download className="h-3.5 w-3.5" /> Buckets CSV
+            </Button>
+          )}
         </div>
       </div>
 

@@ -11,8 +11,9 @@ import { Button, Card, CostCell, Empty, ErrorBox, Input, Select, Side, Skeleton,
 import { getJson } from "@/lib/api/client";
 import { day, num, pct, px, usd } from "@/lib/format";
 import { exportTable } from "@/lib/exports";
+import { useAccess } from "@/lib/hooks";
 
-const REASONS = ["", "INITIAL", "INDEX_REBALANCE", "INDEX_ADD", "INDEX_DELETE", "SUBSCRIPTION", "REDEMPTION", "CASH_SWEEP", "CORP_ACTION", "SYNTHETIC_TEST"];
+const REASONS = ["", "INITIAL", "INDEX_REBALANCE", "INDEX_ADD", "INDEX_DELETE", "SUBSCRIPTION", "REDEMPTION", "CASH_SWEEP", "CORP_ACTION", "REBALANCE", "ENTRY", "EXIT", "SYNTHETIC_TEST"];
 const STRATS = ["", "MOC", "LOC", "PORTFOLIO_TRADE", "RISK_BID", "ALGO_VWAP", "ALGO_TWAP", "ALGO_POV", "ALGO_IS", "HIGH_TOUCH", "INTERNAL_CROSS"];
 const BROKERS = ["", "BRK_A", "BRK_B", "BRK_C", "BRK_D", "BRK_E", "INTERNAL"];
 const VENUES = ["", "XNYS", "XNAS", "ARCX", "BATS", "EDGX", "IEXG", "MEMX", "DARK", "INTERNAL"];
@@ -21,6 +22,7 @@ const PAGE = 100;
 
 /** Three-level expandable blotter: PM → trader → child → fills. Filters live in the URL. */
 export function Blotter({ runId }: { runId: string }) {
+  const { canExport } = useAccess();
   const [f, setF] = useQueryStates({
     date: parseAsString.withDefault(""),
     reason: parseAsString.withDefault(""),
@@ -30,11 +32,12 @@ export function Blotter({ runId }: { runId: string }) {
     size: parseAsString.withDefault(""),
     side: parseAsString.withDefault(""),
     permno: parseAsString.withDefault(""),
+    book: parseAsString.withDefault(""),
     sort: parseAsString.withDefault("exec_notional"),
     page: parseAsInteger.withDefault(0),
     order: parseAsString,
   });
-  const params = { level: "pm", date: f.date || undefined, reason: f.reason || undefined, strategy: f.strategy || undefined, broker: f.broker || undefined, venue: f.venue || undefined, size_bucket: f.size || undefined, side: f.side || undefined, permno: f.permno || undefined, sort: f.sort, limit: PAGE, offset: f.page * PAGE };
+  const params = { level: "pm", date: f.date || undefined, reason: f.reason || undefined, strategy: f.strategy || undefined, broker: f.broker || undefined, venue: f.venue || undefined, size_bucket: f.size || undefined, side: f.side || undefined, permno: f.permno || undefined, book: f.book || undefined, sort: f.sort, limit: PAGE, offset: f.page * PAGE };
   const q = useQuery({ queryKey: ["orders", runId, params], queryFn: () => getJson(`/runs/${runId}/orders`, params), placeholderData: (p) => p });
   const [open, setOpen] = React.useState<Record<string, boolean>>({});
   const set = (k: string, v: string) => setF({ [k]: v || null, page: 0 } as any);
@@ -64,6 +67,9 @@ export function Blotter({ runId }: { runId: string }) {
         <Filter label="Side">
           <Select value={f.side} onChange={(e) => set("side", e.target.value)}>{["", "BUY", "SELL"].map((r) => <option key={r} value={r}>{r || "Both"}</option>)}</Select>
         </Filter>
+        <Filter label="PM book">
+          <Input value={f.book} onChange={(e) => set("book", e.target.value.toUpperCase())} className="h-8 w-24" placeholder="all" />
+        </Filter>
         <Filter label="PERMNO">
           <Input value={f.permno} onChange={(e) => set("permno", e.target.value)} className="h-8 w-24" placeholder="any" />
         </Filter>
@@ -72,10 +78,12 @@ export function Blotter({ runId }: { runId: string }) {
             {[["exec_notional", "Notional"], ["exec_cost_bps", "Exec cost"], ["is_bps", "IS"], ["pct_adv", "%ADV"], ["pct_auction", "%auction"], ["date", "Date"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </Select>
         </Filter>
-        <div className="ml-auto flex gap-2">
-          <Button size="sm" onClick={() => exportTable(runId, "tca_order")}><Download className="h-3.5 w-3.5" /> TCA CSV</Button>
-          <Button size="sm" onClick={() => exportTable(runId, "fill")}><Download className="h-3.5 w-3.5" /> Fills CSV</Button>
-        </div>
+        {canExport && (
+          <div className="ml-auto flex gap-2">
+            <Button size="sm" onClick={() => exportTable(runId, "tca_order")}><Download className="h-3.5 w-3.5" /> TCA CSV</Button>
+            <Button size="sm" onClick={() => exportTable(runId, "fill")}><Download className="h-3.5 w-3.5" /> Fills CSV</Button>
+          </div>
+        )}
       </div>
 
       {q.error && <ErrorBox error={q.error} />}

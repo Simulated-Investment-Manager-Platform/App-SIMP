@@ -377,6 +377,10 @@ book_daily = Table(
     Column("borrow_usd", USD),
     Column("trading_cost_usd", USD),
     Column("turnover_usd", USD),
+    # multi-book runs: each book's P&L at average cost (realised today, unrealised at the close)
+    Column("realised_pnl_usd", USD),
+    Column("unrealised_pnl_usd", USD),
+    Column("income_usd", USD),
 )
 
 position_daily = Table(

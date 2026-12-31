@@ -1,0 +1,77 @@
+# SIMP backend on one small server (built for Oracle's free ARM machine: 2 cores, 12 GB RAM).
+# The website itself runs on Vercel and forwards /api/* here. Only Caddy is reachable from outside.
+name: simp
+
+x-backend: &backend
+  image: simp-backend
+  restart: unless-stopped
+  environment:
+    SIMP_DATABASE_URL: postgresql+psycopg://simp:${POSTGRES_PASSWORD:?set it in deploy/.env}@db:5432/simp
+    SIMP_REDIS_URL: redis://redis:6379/0
+    SIMP_LAKE_ROOT: /lake
+    SIMP_DATA_SOURCE: live
+    SIMP_T2_AUTO_FETCH: "false"        # no BMLL key on the server: T2 uses the bars already in the lake
+    SIMP_AUTH_MODE: public             # visitors look; only allow-listed GitHub users can do more
+    SIMP_ALLOWED_USERS: ${SIMP_ALLOWED_USERS:?set it in deploy/.env}
+    SIMP_SESSION_SECRET: ${SIMP_SESSION_SECRET:?set it in deploy/.env}
+    SIMP_WEB_ORIGIN: ${SIMP_WEB_ORIGIN:?set it in deploy/.env}
+    SIMP_OAUTH_CLIENT_ID: ${SIMP_OAUTH_CLIENT_ID:-}
+    SIMP_OAUTH_CLIENT_SECRET: ${SIMP_OAUTH_CLIENT_SECRET:-}
+    SIMP_CODE_VERSION: ${SIMP_CODE_VERSION:-unknown}
+  volumes:
+    - ${SIMP_LAKE_DIR:-/srv/simp/lake}:/lake
+  depends_on:
+    db: { condition: service_healthy }
+    redis: { condition: service_started }
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    command: ["postgres", "-c", "shared_buffers=1GB", "-c", "work_mem=32MB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=4GB"]
+    shm_size: 512mb
+    environment: { POSTGRES_USER: simp, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}", POSTGRES_DB: simp }
+    volumes:
+      - pg:/var/lib/postgresql/data
+      - ${SIMP_BACKUP_DIR:-/srv/simp/backup}:/backup
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U simp -d simp"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+
+  api:
+    <<: *backend
+    build: ../backend
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  # One run at a time: two would not fit in memory.
+  worker:
+    <<: *backend
+    mem_limit: 6g
+    command: ["dramatiq", "simp.runs.worker", "--queues", "runs", "data", "-p", "1", "-t", "1"]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      SIMP_API_HOST: ${SIMP_API_HOST:?set it in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [api]
+
+volumes:
+  pg: {}
+  caddy_data: {}

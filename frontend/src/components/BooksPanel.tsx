@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import * as React from "react";
 
 import { type Col, DataTable } from "@/components/DataTable";
@@ -8,7 +9,7 @@ import { bps, num, pct, usd } from "@/lib/format";
 
 /** PM books (docs/pm-books.md): each book against the S&P 500, its paper portfolio, the cost split
  * that explains the gap, sector attribution and how the shared desk traded it. */
-export function BooksPanel({ books }: { books: any }) {
+export function BooksPanel({ books, runId }: { books: any; runId?: string }) {
   const list: any[] = books?.books ?? [];
   const [sel, setSel] = React.useState<string | null>(null);
   if (!list.length) return null;
@@ -29,7 +30,11 @@ export function BooksPanel({ books }: { books: any }) {
   const at = cur.attribution ?? {};
   return (
     <Card>
-      <CardHeader title="PM books" subtitle={`Against ${books.benchmark}. Paper = the same decisions filled at decision prices with no costs.`} />
+      <CardHeader
+        title="PM books"
+        subtitle={`Against ${books.benchmark}. Paper = the same decisions filled at decision prices with no costs.`}
+        right={runId ? <Link href={`/runs/${runId}/books?book=${cur.book_id}`} className="text-xs font-medium text-accent hover:underline">Open {cur.book_id}: decisions and P&amp;L →</Link> : undefined}
+      />
       <div className="space-y-4 p-4">
         <DataTable data={list} columns={perf} height="auto" onRowClick={(b) => setSel(b.book_id)} rowKey={(b) => b.book_id} />
         <div className="flex flex-wrap items-center gap-2 text-xs text-ink-2">

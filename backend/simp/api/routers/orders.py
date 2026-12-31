@@ -47,6 +47,7 @@ def orders(
     side: str | None = None,
     pm_order_id: str | None = None,
     trader_order_id: str | None = None,
+    book: str | None = None,
     sort: str = "exec_notional",
     desc: bool = True,
     limit: int = Query(100, le=5000),
@@ -73,6 +74,9 @@ def orders(
     if pm_order_id:
         w.append("p.pm_order_id=:pm")
         p["pm"] = pm_order_id
+    if book:
+        w.append("p.book_id=:bk")
+        p["bk"] = book
     if level == "pm":
         if strategy:
             w.append("t.main_strategy=:st")

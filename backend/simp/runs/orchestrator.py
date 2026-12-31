@@ -299,17 +299,29 @@ def _t2_bar_cache(run_id: str, cfg: RunConfig, lake: Lake, snap: str, md: Any) -
         lake.read(snap, "derived", "security_map"),
         lake.read(snap, "bmll", "reference_listing"),
         log=lambda m: emit(run_id, "log", {"msg": m}),
+        crsp=lake.read(snap, "crsp", "stksecurityinfohist"),
     )
     md.bar_loader = cache.loader(md)
     prior = t2_bars.prior_run(cfg.fund_id, run_id)
     if prior is not None:
-        pairs = t2_bars.run_pairs(prior)
-        _set(run_id, stage="fetch_bars")
-        emit(run_id, "stage", {"stage": "fetch_bars"})
-        n = cache.ensure(pairs)
-        emit(run_id, "log", {"msg": f"T2: prefetch from run {prior}: {n} new (date, name) pairs fetched"})
-        _set(run_id, stage="simulate")
-        emit(run_id, "stage", {"stage": "simulate"})
+        everything = t2_bars.run_pairs(prior)
+        pairs = t2_bars.in_window(everything, cfg.window.bootstrap, cfg.window.end)
+        emit(
+            run_id,
+            "log",
+            {
+                "msg": f"T2: prefetch from run {prior}: {pairs.height} of {everything.height} (date, name) pairs "
+                f"fall in this run's window {cfg.window.bootstrap} .. {cfg.window.end}"
+            },
+        )
+        if pairs.height:
+            _set(run_id, stage="fetch_bars")
+            emit(run_id, "stage", {"stage": "fetch_bars"})
+            n = cache.ensure(pairs)
+            cache.skipped.clear()  # a prefetch is a guess; only pairs this run trades count as skipped
+            emit(run_id, "log", {"msg": f"T2: prefetch from run {prior}: {n} new (date, name) pairs cached"})
+            _set(run_id, stage="simulate")
+            emit(run_id, "stage", {"stage": "simulate"})
     return cache
 
 
@@ -378,6 +390,16 @@ def execute(run_id: str) -> str:
         out = eng.run()
         if bar_cache is not None:
             hashes |= {"t2_bars": bar_cache.audit_hash(), "t2_bar_files": str(len(bar_cache.used))}
+            if bar_cache.skipped:  # BMLL quota ran out: these intraday orders used the daily-VWAP fallback
+                hashes |= {"t2_bars_skipped": str(len(bar_cache.skipped))}
+                emit(
+                    run_id,
+                    "log",
+                    {
+                        "msg": f"T2: {len(bar_cache.skipped)} (date, name) pairs had no minute bars (BMLL quota "
+                        "reached) and were priced from daily VWAP; rerun after the quota resets for full T2"
+                    },
+                )
             _set(run_id, data_snapshot_hashes=hashes)
         t_sim = time.time() - t0
         _set(run_id, status=RunStatus.ANALYSING, stage="analyse", progress=1.0)

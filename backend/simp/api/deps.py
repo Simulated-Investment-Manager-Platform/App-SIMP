@@ -1,4 +1,4 @@
-"""Auth (single-team allow-list, roles viewer/researcher/admin) and DB helpers."""
+"""Auth (allow-list with roles viewer/researcher/admin, plus guests in public mode) and DB helpers."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from simp.db.session import get_engine
 from simp.settings import get_settings
 
 COOKIE = "simp_session"
+GUEST = "guest"  # a visitor who has not signed in (public mode only)
 RANK = {"viewer": 0, "researcher": 1, "admin": 2}
 
 
@@ -23,6 +24,10 @@ RANK = {"viewer": 0, "researcher": 1, "admin": 2}
 class User:
     username: str
     role: str
+
+    @property
+    def is_guest(self) -> bool:
+        return self.username == GUEST
 
     def can(self, role: str) -> bool:
         return RANK.get(self.role, -1) >= RANK[role]
@@ -53,11 +58,22 @@ def current_user(request: Request) -> User:
             name = None
     if name is None and s.auth_mode == "dev":
         name = request.headers.get("x-simp-user") or "tanish"
-    if name is None:
+    if name is None or name == GUEST:
+        if s.auth_mode == "public":
+            return User(GUEST, "viewer")
         raise HTTPException(401, "sign in required")
     u = _lookup(name)
     if u is None:
+        if s.auth_mode == "public":  # removed from the allow-list: can still look, like anyone else
+            return User(GUEST, "viewer")
         raise HTTPException(403, f"{name} is not on the SIMP allow-list")
+    return u
+
+
+def member(u: User = Depends(current_user)) -> User:
+    """Any allow-listed user. Guests may look at every page but not download data or start work."""
+    if u.is_guest:
+        raise HTTPException(403, "sign in required: visitors have view-only access")
     return u
 
 

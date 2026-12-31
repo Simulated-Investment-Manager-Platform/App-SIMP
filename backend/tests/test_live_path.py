@@ -496,6 +496,198 @@ def test_t2_fetches_missing_bars_on_demand(tmp_path) -> None:  # type: ignore[no
     assert [(f.price, f.quantity) for f in fills3] == [(f.price, f.quantity) for f in fills]
 
 
+def test_t2_run_finishes_on_daily_prices_when_the_quota_runs_out(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """BMLL runs out of quota partway: the run does not fail; names it could not fetch are priced
+    from daily data with the fallback flag, and the run counts them."""
+    from simp.data.lake.store import Lake
+    from simp.data.market import load_market
+    from simp.data.pull import pull_live, write_raw
+    from simp.data.synthetic.generator import generate
+    from simp.data.t2_bars import BarCache
+    from simp.errors import QuotaReachedError
+    from simp.runs.engine import Engine
+    from tests.conftest import SMALL_END, SMALL_START, cfg
+
+    w = generate(3, SMALL_START, SMALL_END)
+    lake = Lake(tmp_path)
+    write_raw(lake, {k: v for k, v in w.tables.items() if k[0] == "crsp"}, "CRSP", {}, "test")
+    bmll = {k: v for k, v in w.tables.items() if k[0] == "bmll" and k[1] != "auction_imbalance"}
+    write_raw(lake, bmll, "BMLL", {}, "test")
+    snap = pull_live(lake, SMALL_START, SMALL_END, reuse_crsp=True)
+    calls: list[int] = []
+
+    def puller(needs: pl.DataFrame, staging, log) -> pl.DataFrame:  # type: ignore[no-untyped-def]
+        """Finishes the first half of the names (saved per query, as the real puller does), then the
+        quota runs out."""
+        calls.append(needs.height)
+        done = needs.head(needs.height // 2)
+        rows = [
+            (int(r["listing_id"]), int(r["permno"]), r["date"], m, 50.0, 50.0, 1e6, 5)
+            for r in done.iter_rows(named=True)
+            for m in range(390)
+        ]
+        cols = ["ListingId", "permno", "Date", "Minute", "Mid", "Vwap", "Volume", "Trades"]
+        (staging / "_chunks").mkdir(parents=True, exist_ok=True)
+        day = done["date"][0]
+        pl.DataFrame(rows, schema=cols, orient="row").write_parquet(
+            staging / "_chunks" / f"tpm_{day}_half.parquet"
+        )
+        raise QuotaReachedError("Quota reached for requested service")
+
+    md = load_market(snap, str(tmp_path))
+    cache = BarCache(lake, lake.read(snap, "derived", "security_map"),
+                     lake.read(snap, "bmll", "reference_listing"), puller=puller)  # fmt: skip
+    md.bar_loader = cache.loader(md)
+    out = Engine(cfg(execution_model="T2"), md, "rq", bar_cache=cache).run()
+    assert cache.quota_reached and cache.skipped and len(calls) == 1, calls
+    t2 = [f for f in out.fills if f.fill_model == "T2_REPLAY"]
+    assert any(not f.ref_snapshot["flags"] for f in t2), "names fetched before the quota have minute bars"
+    assert any(f.ref_snapshot["flags"] for f in t2), "names skipped after it fall back to daily data"
+
+
+def test_t2_prefetch_keeps_only_the_new_runs_window() -> None:
+    from simp.data.t2_bars import in_window
+
+    prior = pl.DataFrame(
+        {
+            "date": [
+                date(2022, 6, 29),
+                date(2025, 12, 31),
+                date(2026, 1, 2),
+                date(2026, 3, 31),
+                date(2026, 4, 1),
+            ],
+            "permno": [1, 2, 3, 4, 5],
+        },
+        schema={"date": pl.Date, "permno": pl.Int64},
+    )
+    kept = in_window(prior, date(2026, 1, 2), date(2026, 3, 31))
+    assert kept["permno"].to_list() == [3, 4]  # bootstrap and end days included, the rest dropped
+    assert in_window(prior, date(2020, 1, 1), date(2020, 12, 31)).height == 0
+
+
+def _bars(pairs: list[tuple[date, int]], mid: float = 50.0) -> pl.DataFrame:
+    rows = [(9000 + p, p, d, m, mid, mid, 1e6, 5) for d, p in pairs for m in range(390)]
+    cols = ["ListingId", "permno", "Date", "Minute", "Mid", "Vwap", "Volume", "Trades"]
+    return pl.DataFrame(rows, schema=cols, orient="row").with_columns(pl.col("Minute").cast(pl.Int16))
+
+
+def _needs(todo: pl.DataFrame, smap, ref, crsp=None) -> pl.DataFrame:  # type: ignore[no-untyped-def]
+    return todo.with_columns(
+        listing_id=9000 + pl.col("permno"), sip_listing_id=9000 + pl.col("permno"), ticker=pl.lit("T")
+    )
+
+
+def test_t2_reuses_bars_an_unfinished_fetch_left_behind(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A stopped or failed fetch leaves the puller's per-query files in staging: the next fetch takes
+    every (date, name) they hold, whatever ten-ticker batch it came in, and asks BMLL only for the rest."""
+    from simp.data import t2_bars
+    from simp.data.lake.store import Lake
+
+    monkeypatch.setattr(t2_bars, "resolve_needs", _needs)
+    d1, d2 = date(2026, 1, 5), date(2026, 1, 6)
+    asked: list[set[tuple[date, int]]] = []
+
+    def puller(needs: pl.DataFrame, staging, log) -> pl.DataFrame:  # type: ignore[no-untyped-def]
+        asked.append({(d, int(p)) for d, p in needs.select("date", "permno").iter_rows()})
+        return _bars(sorted(asked[-1]))
+
+    cache = t2_bars.BarCache(Lake(tmp_path), pl.DataFrame(), pl.DataFrame(), puller=puller)
+    chunks = cache.staging / "_chunks"
+    chunks.mkdir(parents=True)
+    _bars([(d1, 1), (d1, 2), (d1, 3)]).write_parquet(
+        chunks / f"tpm_{d1}_aaaa.parquet"
+    )  # an earlier run's batch
+    (chunks / f"tpm_{d1}_bbbb.parquet").write_bytes(b"cut short by a kill")
+
+    want = pl.DataFrame({"date": [d1, d1, d2], "permno": [2, 4, 2]})
+    assert cache.ensure(want) == 3  # 1 from staging + 2 fetched
+    assert asked == [{(d1, 4), (d2, 2)}]  # (d1, 2) came from staging; (d1, 1) and (d1, 3) were not wanted
+    assert {(d1, 2), (d1, 4), (d2, 2)} <= cache.fetched() and (d1, 1) not in cache.fetched()
+    assert set(cache.read_day(d1)["permno"].unique().to_list()) == {2, 4}
+    assert cache.ensure(want) == 0 and len(asked) == 1
+
+
+def test_t2_keeps_what_a_failed_fetch_downloaded(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from simp.data import t2_bars
+    from simp.data.lake.store import Lake
+
+    monkeypatch.setattr(t2_bars, "resolve_needs", _needs)
+    d = date(2026, 1, 5)
+
+    def quota(needs: pl.DataFrame, staging, log) -> pl.DataFrame:  # type: ignore[no-untyped-def]
+        (staging / "_chunks").mkdir(parents=True, exist_ok=True)
+        _bars([(d, 1), (d, 2)]).write_parquet(staging / "_chunks" / f"tpm_{d}_first.parquet")
+        raise t2_bars.DataMissingError("network down")  # the second query never ran
+
+    cache = t2_bars.BarCache(Lake(tmp_path), pl.DataFrame(), pl.DataFrame(), puller=quota)
+    with pytest.raises(t2_bars.DataMissingError, match="network"):
+        cache.ensure(pl.DataFrame({"date": [d, d, d], "permno": [1, 2, 3]}))
+    assert cache.fetched() == {(d, 1), (d, 2)}  # kept; (d, 3) is asked for again next time
+    assert set(cache.read_day(d)["permno"].unique().to_list()) == {1, 2}
+
+
+def test_t2_skips_fetching_once_the_bmll_quota_is_reached(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from simp.data import t2_bars
+    from simp.data.lake.store import Lake
+
+    monkeypatch.setattr(t2_bars, "resolve_needs", _needs)
+    d, d2 = date(2026, 1, 5), date(2026, 1, 6)
+    calls: list[int] = []
+
+    def quota(needs: pl.DataFrame, staging, log) -> pl.DataFrame:  # type: ignore[no-untyped-def]
+        calls.append(needs.height)
+        (staging / "_chunks").mkdir(parents=True, exist_ok=True)
+        _bars([(d, 1)]).write_parquet(staging / "_chunks" / f"tpm_{d}_first.parquet")
+        raise t2_bars.QuotaReachedError("Quota reached for requested service")
+
+    cache = t2_bars.BarCache(Lake(tmp_path), pl.DataFrame(), pl.DataFrame(), puller=quota)
+    assert cache.ensure(pl.DataFrame({"date": [d, d, d], "permno": [1, 2, 3]})) == 1  # no exception
+    assert cache.quota_reached and cache.skipped == {(d, 2), (d, 3)}
+    assert cache.ensure(pl.DataFrame({"date": [d2], "permno": [4]})) == 0
+    assert len(calls) == 1, "no fetch is tried after the quota error"
+    assert cache.skipped == {(d, 2), (d, 3), (d2, 4)}
+    assert cache.fetched() == {(d, 1)}  # skipped pairs stay out of the ledger: a later run asks again
+
+
+def test_t2_asks_renamed_companies_by_their_ticker_on_the_date() -> None:
+    """BMLL's reference listing back-dates today's ticker or keeps a stale one; CRSP has the date's."""
+    from simp.data.t2_bars import historical_tickers
+
+    d22, d24 = date(2022, 6, 29), date(2024, 3, 1)
+    needs = pl.DataFrame(
+        {
+            "date": [d22, d24, d22, d22, d22, d22],
+            "permno": [12981, 12981, 83443, 77, 16851, 90319],
+            "listing_id": [1, 1, 2, 3, 4, 5],
+            "sip_listing_id": [11, 11, 22, 33, 44, 55],
+            "ticker": ["FBIN", "FBIN", "BRK B", None, "DWDP", "GOOG L"],
+        }
+    )
+    crsp = pl.DataFrame(
+        {
+            "permno": [12981, 12981, 12981, 83443, 16851, 90319],
+            "ticker": ["FBHS", "FBIN", "FBIN", "BRK", "DD", "GOOGL"],
+            "secinfostartdt": [date(2021, 12, 21), date(2022, 12, 15), date(2023, 10, 1)]
+            + [date(2010, 1, 1)] * 3,
+            "secinfoenddt": [date(2022, 12, 14), date(2023, 9, 28)] + [date(2026, 9, 30)] * 4,
+        }
+    )
+    out = historical_tickers(needs, crsp)
+    got = {(d, p, t) for d, p, t in out.select("date", "permno", "ticker").iter_rows()}
+    assert got == {
+        (d22, 77, None),  # no @SIP listing: stays a fallback
+        (d22, 12981, "FBHS"),  # BMLL back-dates today's FBIN: ask under both
+        (d22, 12981, "FBIN"),
+        (d24, 12981, "FBIN"),
+        (d22, 16851, "DD"),  # BMLL keeps the stale DWDP
+        (d22, 16851, "DWDP"),
+        (d22, 83443, "BRK B"),  # share-class forms stay as BMLL writes them
+        (d22, 90319, "GOOG L"),
+    }
+    assert out.columns == needs.columns
+
+
 def test_live_source_never_picks_a_synthetic_snapshot(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """With SIMP_DATA_SOURCE=live, a synthetic snapshot made after the live one is ignored."""
     from types import SimpleNamespace

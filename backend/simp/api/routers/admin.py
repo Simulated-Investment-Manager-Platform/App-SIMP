@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import secrets
 import time
 from datetime import UTC, date, datetime
 from typing import Any
@@ -19,7 +20,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from simp.api.deps import COOKIE, User, current_user, one, require, rows, serializer
+from simp.api.deps import COOKIE, User, current_user, member, one, require, rows, serializer
 from simp.api.schemas import FundIn, FundOut, Me, ValidateOut
 from simp.data.jobs import create_job
 from simp.db import schema as S
@@ -37,6 +38,14 @@ def me(u: User = Depends(current_user)) -> Me:
     return Me(username=u.username, role=u.role, auth_mode=get_settings().auth_mode)
 
 
+STATE_COOKIE = "simp_oauth_state"
+
+
+def _set_cookie(r: Response, name: str, value: str, max_age: int | None = None) -> None:
+    https = get_settings().web_origin.startswith("https://")
+    r.set_cookie(name, value, max_age=max_age, httponly=True, samesite="lax", secure=https)
+
+
 @router.post("/auth/dev-login", tags=["auth"])
 def dev_login(body: dict[str, str], response: Response) -> dict[str, str]:
     if get_settings().auth_mode != "dev":
@@ -44,7 +53,7 @@ def dev_login(body: dict[str, str], response: Response) -> dict[str, str]:
     u = one("select username, role from users where username=:u", u=body.get("username", ""))
     if not u:
         raise HTTPException(403, "not on the allow-list")
-    response.set_cookie(COOKIE, serializer().dumps({"u": u["username"]}), httponly=True, samesite="lax")
+    _set_cookie(response, COOKIE, serializer().dumps({"u": u["username"]}))
     return {"username": u["username"], "role": u["role"]}
 
 
@@ -59,15 +68,25 @@ def oauth_login() -> RedirectResponse:
     s = get_settings()
     if not s.oauth_client_id:
         raise HTTPException(501, "OAuth is not configured (SIMP_OAUTH_CLIENT_ID)")
-    q = urlencode({"client_id": s.oauth_client_id, "scope": "read:user", "allow_signup": "false"})
-    return RedirectResponse(f"https://github.com/login/oauth/authorize?{q}")
+    # The callback only accepts the same random value back from the same browser, so nobody can
+    # finish a sign-in that this browser did not start.
+    state = secrets.token_urlsafe(32)
+    q = urlencode(
+        {"client_id": s.oauth_client_id, "scope": "read:user", "allow_signup": "false", "state": state}
+    )
+    r = RedirectResponse(f"https://github.com/login/oauth/authorize?{q}")
+    _set_cookie(r, STATE_COOKIE, state, max_age=600)
+    return r
 
 
 @router.get("/auth/callback", tags=["auth"])
-def oauth_callback(code: str) -> RedirectResponse:
+def oauth_callback(request: Request, code: str, state: str = "") -> RedirectResponse:
     s = get_settings()
     if not (s.oauth_client_id and s.oauth_client_secret):
         raise HTTPException(501, "OAuth is not configured")
+    expected = request.cookies.get(STATE_COOKIE, "")
+    if not expected or not secrets.compare_digest(expected.encode(), state.encode()):
+        raise HTTPException(400, "sign-in expired or was not started from this browser; try again")
     tok = httpx.post(
         "https://github.com/login/oauth/access_token",
         headers={"Accept": "application/json"},
@@ -90,7 +109,8 @@ def oauth_callback(code: str) -> RedirectResponse:
     if not one("select username from users where username=:u", u=login or ""):
         raise HTTPException(403, f"{login} is not on the SIMP allow-list")
     r = RedirectResponse(s.web_origin)
-    r.set_cookie(COOKIE, serializer().dumps({"u": login}), httponly=True, samesite="lax")
+    _set_cookie(r, COOKIE, serializer().dumps({"u": login}))
+    r.delete_cookie(STATE_COOKIE)
     return r
 
 
@@ -184,8 +204,13 @@ def overview(_: User = Depends(current_user)) -> dict[str, Any]:
 
 # ------------------------------------------------------------------ data jobs & review queues
 @router.get("/data/jobs", tags=["data"])
-def jobs(_: User = Depends(current_user)) -> list[dict[str, Any]]:
-    return rows("select * from data_job order by created_at desc limit 50")
+def jobs(u: User = Depends(current_user)) -> list[dict[str, Any]]:
+    out = rows("select * from data_job order by created_at desc limit 50")
+    if u.is_guest:  # errors can carry server paths and account details
+        for r in out:
+            if r["error"]:
+                r["error"] = "failed (details shown to signed-in team members only)"
+    return out
 
 
 @router.post("/data/pull", tags=["data"])
@@ -287,7 +312,7 @@ def review_ca(
 
 # ------------------------------------------------------------------ settings
 @router.get("/users", tags=["settings"])
-def users(_: User = Depends(current_user)) -> list[dict[str, Any]]:
+def users(_: User = Depends(member)) -> list[dict[str, Any]]:
     return rows("select username, role, display_name, created_at from users order by username")
 
 
@@ -337,7 +362,7 @@ def _validate(text: str) -> tuple[DeskPolicy | None, list[str]]:
 
 
 @router.post("/desk-policies/validate", response_model=ValidateOut, tags=["settings"])
-def validate_policy(body: dict[str, str], _: User = Depends(current_user)) -> ValidateOut:
+def validate_policy(body: dict[str, str], _: User = Depends(member)) -> ValidateOut:
     p, errs = _validate(body.get("yaml", ""))
     return ValidateOut(ok=p is not None, errors=errs, rules=len(p.rules) if p else None)
 
@@ -393,7 +418,7 @@ class ExportIn(BaseModel):
 
 
 @router.post("/exports", tags=["exports"])
-def export(body: ExportIn, u: User = Depends(current_user)) -> StreamingResponse:
+def export(body: ExportIn, u: User = Depends(member)) -> StreamingResponse:
     if body.table in REFUSED or body.table not in EXPORTABLE:
         raise HTTPException(
             403,
@@ -417,7 +442,7 @@ def export(body: ExportIn, u: User = Depends(current_user)) -> StreamingResponse
     src = (
         "SYNTHETIC data (not real CRSP/BMLL)"
         if label == "SYNTHETIC"
-        else "derived from CRSP (WRDS) and BMLL; licensed — not for redistribution"
+        else "derived from CRSP (WRDS) and BMLL; licensed, not for redistribution"
     )
     mark = f"SIMP export | run {body.run_id} | config {run['config_hash'][:12]} | {src} | {datetime.now(UTC).isoformat()} | {u.username}"
     eid = ulid_from(
